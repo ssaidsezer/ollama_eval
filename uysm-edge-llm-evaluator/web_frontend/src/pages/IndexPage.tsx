@@ -56,7 +56,6 @@ export function IndexPage() {
   const qaModels = useMemo(() => ollamaQ.data?.models ?? [], [ollamaQ.data?.models])
 
   const baseName = cfgQ.data?.default_collection_name ?? 'uysm'
-  const qdrantUrl = cfgQ.data?.qdrant_url ?? ''
   const selectedEmbedModel = embedModel || embedModels[0] || ''
   const configuredBoundaryModel = cfgQ.data?.smart_boundary_llm_model ?? 'qwen3:1.7b'
   const selectedBoundaryModel =
@@ -74,20 +73,19 @@ export function IndexPage() {
       )
       return {
         smart: true,
-        text: `Smart RAG | Embedding: ${selectedEmbedModel} | Sınır LLM: ${selectedBoundaryModel} | İndeksleme Ollama: ${useRemoteIndexing ? indexOllamaBaseUrl : 'mevcut ayar'} | Koleksiyonlar: ${name}_parents / ${name}_children | Qdrant: ${qdrantUrl}`,
+        text: `Smart RAG | Embedding: ${selectedEmbedModel} | Sınır LLM: ${selectedBoundaryModel} | İndeksleme Ollama: ${useRemoteIndexing ? indexOllamaBaseUrl : 'mevcut ayar'} | Koleksiyonlar: ${name}_parents / ${name}_children`,
       }
     }
     const name = collectionNameFull(baseName, selectedEmbedModel, chunkSize, chunkOverlap)
     return {
       smart: false,
-      text: `Klasik RAG | Embedding: ${selectedEmbedModel} | İndeksleme Ollama: ${useRemoteIndexing ? indexOllamaBaseUrl : 'mevcut ayar'} | Koleksiyon: ${name} | Qdrant: ${qdrantUrl}`,
+      text: `Klasik RAG | Embedding: ${selectedEmbedModel} | İndeksleme Ollama: ${useRemoteIndexing ? indexOllamaBaseUrl : 'mevcut ayar'} | Koleksiyon: ${name}`,
     }
   }, [
     baseName,
     indexOllamaBaseUrl,
     selectedEmbedModel,
     indexMode,
-    qdrantUrl,
     smartParent,
     smartChild,
     smartOverlap,
@@ -124,7 +122,7 @@ export function IndexPage() {
   return (
     <Box>
       <Typography variant="h6" gutterBottom>
-        PDF&apos;leri Qdrant&apos;a indeksle (Ollama Embedding)
+        PDF&apos;leri PostgreSQL&apos;e indeksle (Ollama Embedding)
       </Typography>
       <Box
         sx={{
@@ -382,7 +380,7 @@ export function IndexPage() {
               </Alert>
               <Typography variant="subtitle2" sx={{ mt: 1 }}>
                 Süre: PDF {String(result.pdf_extract_sec)}s | Embed{' '}
-                {String(result.ollama_embed_sec)}s | Qdrant {String(result.qdrant_upsert_sec)}
+                {String(result.ollama_embed_sec)}s | Veritabanı {String(result.db_write_sec)}
                 s | Toplam {String(result.total_sec)}s
               </Typography>
             </>
@@ -394,8 +392,7 @@ export function IndexPage() {
               </Alert>
               <Typography variant="subtitle2" sx={{ mt: 1 }}>
                 PDF {String(result.pdf_extract_sec)}s | LLM {String(result.llm_boundary_sec)}s |
-                Parent store {String(result.parent_store_sec)}s | Child embed{' '}
-                {String(result.child_embed_sec)}s | Child upsert {String(result.child_upsert_sec)}
+                Child embed {String(result.child_embed_sec)}s | Veritabanı {String(result.child_upsert_sec)}
                 s | Toplam {String(result.total_sec)}s
               </Typography>
               {Number(result.timeout_count) > 0 && (

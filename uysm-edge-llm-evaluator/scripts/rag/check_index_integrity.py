@@ -13,10 +13,9 @@ if str(REPO_ROOT) not in sys.path:
 from rag.config import (  # noqa: E402
     OLLAMA_BASE_URL,
     OLLAMA_EMBED_MODEL,
-    QDRANT_URL,
     SMART_BOUNDARY_LLM_MODEL,
 )
-from rag.qdrant_store import get_qdrant_client, inspect_parent_child_integrity  # noqa: E402
+from rag.pg_store import inspect_parent_child_integrity  # noqa: E402
 from rag.smart_indexing import index_pdfs_smart  # noqa: E402
 
 
@@ -25,14 +24,13 @@ def parse_args() -> argparse.Namespace:
         description="Check smart RAG parent-child referential integrity."
     )
     parser.add_argument("--base-collection", required=True)
-    parser.add_argument("--source", help="Limit the read-only check to one source payload value.")
+    parser.add_argument("--source", help="Limit the read-only check to one file name.")
     parser.add_argument("--json", action="store_true", help="Print compact JSON.")
     parser.add_argument(
         "--rebuild-source",
         type=Path,
         help="Mutating operation: rebuild exactly this PDF source before checking it.",
     )
-    parser.add_argument("--qdrant-url", default=QDRANT_URL)
     parser.add_argument("--ollama-base-url", default=OLLAMA_BASE_URL)
     parser.add_argument("--embed-model", default=OLLAMA_EMBED_MODEL)
     parser.add_argument("--boundary-model", default=SMART_BOUNDARY_LLM_MODEL)
@@ -51,17 +49,11 @@ def main() -> int:
             base_collection=args.base_collection,
             boundary_llm_model=args.boundary_model,
             embed_model=args.embed_model,
-            qdrant_url=args.qdrant_url,
             ollama_base_url=args.ollama_base_url,
         )
-        source = str(source_path)
+        source = source_path.name
 
-    client = get_qdrant_client(args.qdrant_url)
-    report = inspect_parent_child_integrity(
-        client,
-        args.base_collection,
-        source=source,
-    )
+    report = inspect_parent_child_integrity(args.base_collection, source=source)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:

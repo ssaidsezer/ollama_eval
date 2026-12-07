@@ -12,7 +12,7 @@ import openai
 
 import pipeline
 from scripts.evaluation import run_rag_ablation
-from rag import bm25, indexing, qdrant_store, retrieval, smart_indexing
+from rag import bm25, indexing, pg_store, retrieval, smart_indexing
 from rag.chunking import (
     _child_block_id,
     _chunk_id,
@@ -26,6 +26,17 @@ from web_backend.chat_service import run_chat_eval
 from web_backend import analysis_service
 from web_backend import model_profiles_store
 from web_backend.schemas import ChatEvalRequest
+
+
+def _records(payloads):
+    return lambda collection, ids=None, source=None: [(str(i), payload) for i, payload in enumerate(payloads)]
+
+
+def _by_ids(parents, children):
+    def get_records(collection, ids=None, source=None):
+        return parents(collection, ids) if ids is not None else _records(children)(collection)
+
+    return get_records
 
 
 @pytest.fixture(autouse=True)
@@ -755,17 +766,12 @@ def test_vector_retrieval_forwards_embedding_timeout(monkeypatch) -> None:
         captured.update(texts=texts, model=model, timeout=timeout)
         return [[0.1, 0.2]]
 
-    class Client:
-        def query_points(self, **kwargs):
-            return SimpleNamespace(points=[])
-
     monkeypatch.setattr(retrieval, "get_embeddings", fake_embeddings)
-    monkeypatch.setattr(retrieval, "get_qdrant_client", lambda url: Client())
+    monkeypatch.setattr(pg_store, "search", lambda *args, **kwargs: [])
 
     assert retrieval.retrieve_chunks(
         "soru",
         collection_name="docs",
-        qdrant_url="http://qdrant",
         embed_model="embedding-model",
         embedding_timeout=321,
     ) == []
@@ -914,48 +920,47 @@ def test_split_children_from_parent_produces_stable_metadata_and_current_overlap
     assert children[0]["metadata"] == {"source": "doc.pdf", "block_idx": 3, "child_idx": 0}
 
 
-def test_index_pdfs_uses_job_specific_ollama_base_url(monkeypatch) -> None:
-    calls = {}
+def _fake_stores(monkeypatch, module) -> tuple[list, list]:
+    calls: list = []
+    saved: list = []
+    monkeypatch.setattr(module.s3_store, "put_pdf", lambda key, path: calls.append("put_pdf"))
+    monkeypatch.setattr(
+        module.pg_store,
+        "save_document",
+        lambda **kwargs: (calls.append("save_document"), saved.append(kwargs)),
+    )
+    return calls, saved
 
+
+def _fake_classic_chunks(monkeypatch) -> None:
     monkeypatch.setattr(
         indexing,
         "_extract_pdf_chunks",
-        lambda *args, **kwargs: [
-            {
-                "id": "chunk-1",
-                "text": "Alpha",
-                "metadata": {"source": "doc.pdf", "page": 1, "chunk_index": 0},
-            }
+        lambda path, **kwargs: [
+            {"id": "chunk-1", "text": "Alpha", "metadata": {"source": path, "page": 1, "chunk": 0}}
         ],
     )
+
+
+def test_index_pdfs_uses_job_specific_ollama_base_url(monkeypatch) -> None:
+    calls = {}
+    _fake_classic_chunks(monkeypatch)
+    _fake_stores(monkeypatch, indexing)
 
     def fake_get_embeddings(texts, model, base_url):
         calls["embeddings"] = {"texts": texts, "model": model, "base_url": base_url}
         return [[0.1, 0.2]]
 
-    class FakeClient:
-        def delete(self, **kwargs):
-            calls["delete"] = kwargs
-
-        def upsert(self, **kwargs):
-            calls["upsert"] = kwargs
-
     monkeypatch.setattr(indexing, "get_embeddings", fake_get_embeddings)
-    monkeypatch.setattr(indexing, "get_qdrant_client", lambda url: FakeClient())
-    monkeypatch.setattr(indexing, "ensure_collection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         indexing,
         "invalidate_bm25_cache",
-        lambda qdrant_url, collection_name: calls.setdefault(
-            "invalidated", (qdrant_url, collection_name)
-        ),
-        raising=False,
+        lambda collection_name: calls.setdefault("invalidated", collection_name),
     )
 
     indexing.index_pdfs(
         ["doc.pdf"],
         collection_name="docs",
-        qdrant_url="http://qdrant",
         embed_model="embeddinggemma:300m",
         ollama_base_url="http://192.168.1.151:11434",
     )
@@ -965,7 +970,57 @@ def test_index_pdfs_uses_job_specific_ollama_base_url(monkeypatch) -> None:
         "model": "embeddinggemma:300m",
         "base_url": "http://192.168.1.151:11434",
     }
-    assert calls["invalidated"] == ("http://qdrant", "docs")
+    assert calls["invalidated"] == "docs"
+
+
+def test_index_pdfs_stores_file_then_saves_document(monkeypatch) -> None:
+    _fake_classic_chunks(monkeypatch)
+    calls, saved = _fake_stores(monkeypatch, indexing)
+    monkeypatch.setattr(indexing, "get_embeddings", lambda texts, model, base_url: [[0.1, 0.2]])
+
+    timings = indexing.index_pdfs(["/tmp/x/doc.pdf"], collection_name="docs", embed_model="m")
+
+    [document] = saved
+    assert calls == ["put_pdf", "save_document"]
+    assert document["source"] == "doc.pdf"
+    assert document["s3_key"] == f"{document['document_id']}/doc.pdf"
+    assert document["rows"] == [
+        {
+            "collection": "docs",
+            "id": "chunk-1",
+            "text": "Alpha",
+            "parent_id": None,
+            "embedding": [0.1, 0.2],
+            "metadata": {"source": "doc.pdf", "page": 1, "chunk": 0},
+        }
+    ]
+    assert "db_write_sec" in timings
+
+
+def test_index_pdfs_ignores_a_repeated_path(monkeypatch) -> None:
+    _fake_classic_chunks(monkeypatch)
+    _calls, saved = _fake_stores(monkeypatch, indexing)
+    monkeypatch.setattr(indexing, "get_embeddings", lambda texts, model, base_url: [[0.1] for _ in texts])
+
+    indexing.index_pdfs(["doc.pdf", "doc.pdf"], collection_name="docs", embed_model="m")
+
+    [document] = saved
+    assert len(document["rows"]) == 1
+
+
+def test_index_pdfs_saves_nothing_when_upload_fails(monkeypatch) -> None:
+    _fake_classic_chunks(monkeypatch)
+    _calls, saved = _fake_stores(monkeypatch, indexing)
+    monkeypatch.setattr(indexing, "get_embeddings", lambda texts, model, base_url: [[0.1, 0.2]])
+
+    def fail(key, path):
+        raise ConnectionError("minio down")
+
+    monkeypatch.setattr(indexing.s3_store, "put_pdf", fail)
+
+    with pytest.raises(ConnectionError):
+        indexing.index_pdfs(["doc.pdf"], collection_name="docs", embed_model="m")
+    assert saved == []
 
 
 def test_smart_index_pdfs_uses_job_specific_ollama_base_url_for_boundary_and_embeddings(
@@ -1004,29 +1059,12 @@ def test_smart_index_pdfs_uses_job_specific_ollama_base_url_for_boundary_and_emb
         calls["embeddings"] = {"texts": texts, "model": model, "base_url": base_url}
         return [[0.1, 0.2]]
 
-    class FakeClient:
-        def delete(self, **kwargs):
-            pass
-
-        def upsert(self, **kwargs):
-            calls.setdefault("upserts", []).append(kwargs)
-
+    _calls, saved = _fake_stores(monkeypatch, smart_indexing)
     monkeypatch.setattr(smart_indexing, "get_embeddings", fake_get_embeddings)
-    monkeypatch.setattr(smart_indexing, "get_qdrant_client", lambda url: FakeClient())
-    monkeypatch.setattr(smart_indexing, "_ensure_parent_collection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(smart_indexing, "ensure_collection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         smart_indexing,
         "invalidate_bm25_cache",
-        lambda qdrant_url, collection_name: calls.setdefault(
-            "invalidated", (qdrant_url, collection_name)
-        ),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        smart_indexing,
-        "inspect_parent_child_integrity",
-        lambda *args, **kwargs: {"ok": True},
+        lambda collection_name: calls.setdefault("invalidated", collection_name),
     )
 
     smart_indexing.index_pdfs_smart(
@@ -1034,7 +1072,6 @@ def test_smart_index_pdfs_uses_job_specific_ollama_base_url_for_boundary_and_emb
         base_collection="docs",
         boundary_llm_model="qwen3:1.7b",
         embed_model="embeddinggemma:300m",
-        qdrant_url="http://qdrant",
         ollama_base_url="http://192.168.1.151:11434",
     )
 
@@ -1048,38 +1085,26 @@ def test_smart_index_pdfs_uses_job_specific_ollama_base_url_for_boundary_and_emb
         "model": "embeddinggemma:300m",
         "base_url": "http://192.168.1.151:11434",
     }
-    assert calls["upserts"]
-    assert all(call.get("wait") is True for call in calls["upserts"])
-    assert calls["invalidated"] == ("http://qdrant", "docs_children")
+    [document] = saved
+    assert document["collection"] == "docs"
+    assert [(r["collection"], r["embedding"]) for r in document["rows"]] == [
+        ("docs_parents", None),
+        ("docs_children", [0.1, 0.2]),
+    ]
+    assert calls["invalidated"] == "docs_children"
 
 
-def test_inspect_parent_child_integrity_reports_both_directions() -> None:
-    class FakeScrollClient:
-        def scroll(self, **kwargs):
-            if kwargs["collection_name"] == "docs_parents":
-                return (
-                    [
-                        SimpleNamespace(id="p1", payload={"source": "a.pdf"}),
-                        SimpleNamespace(id="p2", payload={"source": "a.pdf"}),
-                    ],
-                    None,
-                )
-            return (
-                [
-                    SimpleNamespace(
-                        id="child-ok", payload={"parent_id": "p1", "source": "a.pdf"}
-                    ),
-                    SimpleNamespace(
-                        id="child-orphan",
-                        payload={"parent_id": "missing-parent", "source": "a.pdf"},
-                    ),
-                ],
-                None,
-            )
+def test_inspect_parent_child_integrity_reports_both_directions(monkeypatch) -> None:
+    records = {
+        "docs_parents": [("p1", {"source": "a.pdf"}), ("p2", {"source": "a.pdf"})],
+        "docs_children": [
+            ("child-ok", {"parent_id": "p1", "source": "a.pdf"}),
+            ("child-orphan", {"parent_id": "missing-parent", "source": "a.pdf"}),
+        ],
+    }
+    monkeypatch.setattr(pg_store, "get_records", lambda collection, source=None: records[collection])
 
-    report = qdrant_store.inspect_parent_child_integrity(
-        FakeScrollClient(), base_collection="docs"
-    )
+    report = pg_store.inspect_parent_child_integrity("docs")
 
     assert report["parents"] == 2
     assert report["children"] == 2
@@ -1088,25 +1113,18 @@ def test_inspect_parent_child_integrity_reports_both_directions() -> None:
     assert report["source_sets_equal"] is True
     assert report["ok"] is False
 
-
-def test_inspect_parent_child_integrity_filters_source_and_reports_clean() -> None:
+def test_inspect_parent_child_integrity_filters_source_and_reports_clean(monkeypatch) -> None:
     calls = []
 
-    class FakeScrollClient:
-        def scroll(self, **kwargs):
-            calls.append(kwargs)
-            source = kwargs["scroll_filter"].must[0].match.value
-            assert source == "a.pdf"
-            if kwargs["collection_name"] == "docs_parents":
-                return ([SimpleNamespace(id="p1", payload={"source": source})], None)
-            return (
-                [SimpleNamespace(id="c1", payload={"parent_id": "p1", "source": source})],
-                None,
-            )
+    def fake_get_records(collection, source=None):
+        calls.append((collection, source))
+        if collection == "docs_parents":
+            return [("p1", {"source": source})]
+        return [("c1", {"parent_id": "p1", "source": source})]
 
-    report = qdrant_store.inspect_parent_child_integrity(
-        FakeScrollClient(), base_collection="docs", source="a.pdf"
-    )
+    monkeypatch.setattr(pg_store, "get_records", fake_get_records)
+
+    report = pg_store.inspect_parent_child_integrity("docs", source="a.pdf")
 
     assert report == {
         "parents": 1,
@@ -1116,26 +1134,12 @@ def test_inspect_parent_child_integrity_filters_source_and_reports_clean() -> No
         "source_sets_equal": True,
         "ok": True,
     }
-    assert len(calls) == 2
+    assert calls == [("docs_parents", "a.pdf"), ("docs_children", "a.pdf")]
 
-
-def test_smart_index_preparation_failure_does_not_delete_or_upsert(monkeypatch) -> None:
-    class RecordingClient:
-        def __init__(self):
-            self.delete_calls = []
-            self.upsert_calls = []
-
-        def delete(self, **kwargs):
-            self.delete_calls.append(kwargs)
-
-        def upsert(self, **kwargs):
-            self.upsert_calls.append(kwargs)
-
-    client = RecordingClient()
+def test_smart_index_preparation_failure_stores_nothing(monkeypatch) -> None:
     monkeypatch.setattr(smart_indexing, "_extract_full_pdf_text", lambda path: "Alpha beta")
     monkeypatch.setattr(smart_indexing, "_split_into_parent_blocks", lambda *args, **kwargs: ["Alpha beta"])
-    monkeypatch.setattr(smart_indexing, "_ensure_parent_collection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(smart_indexing, "get_qdrant_client", lambda url: client)
+    calls, _saved = _fake_stores(monkeypatch, smart_indexing)
     monkeypatch.setattr(
         smart_indexing,
         "get_embeddings",
@@ -1143,112 +1147,9 @@ def test_smart_index_preparation_failure_does_not_delete_or_upsert(monkeypatch) 
     )
 
     with pytest.raises(RuntimeError, match="embedding failed"):
-        smart_indexing.index_pdfs_smart(
-            ["doc.pdf"],
-            base_collection="docs",
-            qdrant_url="http://qdrant",
-            ollama_base_url="",
-        )
+        smart_indexing.index_pdfs_smart(["doc.pdf"], base_collection="docs", ollama_base_url="")
 
-    assert client.delete_calls == []
-    assert client.upsert_calls == []
-
-
-def test_qdrant_query_points_compat_prefers_query_points_response_points() -> None:
-    class QueryPointsClient:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def query_points(self, **kwargs):
-            self.calls.append(kwargs)
-            return SimpleNamespace(points=["first", "second"])
-
-    client = QueryPointsClient()
-
-    results = qdrant_store._qdrant_query_points_compat(
-        client=client,
-        collection_name="docs",
-        query_vector=[0.1, 0.2],
-        limit=2,
-        score_threshold=0.55,
-        run_id="test",
-        location="test",
-    )
-
-    assert results == ["first", "second"]
-    assert client.calls == [
-        {
-            "collection_name": "docs",
-            "query": [0.1, 0.2],
-            "limit": 2,
-            "score_threshold": 0.55,
-        }
-    ]
-
-
-def test_qdrant_query_points_compat_passes_offset_when_provided() -> None:
-    class QueryPointsClient:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def query_points(self, **kwargs):
-            self.calls.append(kwargs)
-            return SimpleNamespace(points=[])
-
-    client = QueryPointsClient()
-
-    qdrant_store._qdrant_query_points_compat(
-        client=client,
-        collection_name="docs_children",
-        query_vector=[0.1, 0.2],
-        limit=16,
-        score_threshold=0.55,
-        run_id="test",
-        location="test",
-        offset=16,
-    )
-
-    assert client.calls == [
-        {
-            "collection_name": "docs_children",
-            "query": [0.1, 0.2],
-            "limit": 16,
-            "score_threshold": 0.55,
-            "offset": 16,
-        }
-    ]
-
-
-def test_qdrant_query_points_compat_falls_back_to_search() -> None:
-    class SearchClient:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def search(self, **kwargs):
-            self.calls.append(kwargs)
-            return [{"payload": {"text": "fallback"}, "score": 0.9}]
-
-    client = SearchClient()
-
-    results = qdrant_store._qdrant_query_points_compat(
-        client=client,
-        collection_name="docs",
-        query_vector=[0.3],
-        limit=1,
-        score_threshold=0.5,
-        run_id="test",
-        location="test",
-    )
-
-    assert results == [{"payload": {"text": "fallback"}, "score": 0.9}]
-    assert client.calls == [
-        {
-            "collection_name": "docs",
-            "query_vector": [0.3],
-            "limit": 1,
-            "score_threshold": 0.5,
-        }
-    ]
+    assert calls == []
 
 
 def test_select_unique_parent_hits_skips_duplicate_parents_until_k() -> None:
@@ -1259,7 +1160,7 @@ def test_select_unique_parent_hits_skips_duplicate_parents_until_k() -> None:
         ({"parent_id": "p3", "text": "p3-a", "child_idx": 0}, 0.80),
     ]
 
-    ids, info = qdrant_store._select_unique_parent_hits(candidates, k=3)
+    ids, info = pg_store._select_unique_parent_hits(candidates, k=3)
 
     assert ids == ["p1", "p2", "p3"]
     assert info["p1"]["child_text"] == "p1-a"
@@ -1270,137 +1171,88 @@ def test_select_unique_parent_hits_skips_duplicate_parents_until_k() -> None:
 def test_select_unique_parent_hits_returns_empty_for_non_positive_k() -> None:
     candidates = [({"parent_id": "p1", "text": "p1-a"}, 0.99)]
 
-    assert qdrant_store._select_unique_parent_hits(candidates, k=0) == ([], {})
-    assert qdrant_store._select_unique_parent_hits(candidates, k=-1) == ([], {})
+    assert pg_store._select_unique_parent_hits(candidates, k=0) == ([], {})
+    assert pg_store._select_unique_parent_hits(candidates, k=-1) == ([], {})
 
 
 def test_retrieve_chunks_smart_pages_until_k_unique_parents(monkeypatch) -> None:
-    class ParentClient:
-        def retrieve(self, **kwargs):
-            assert kwargs["ids"] == ["p1", "p2", "p3"]
-            return [
-                SimpleNamespace(id="p1", payload={"text": "Parent one"}),
-                SimpleNamespace(id="p2", payload={"text": "Parent two"}),
-                SimpleNamespace(id="p3", payload={"text": "Parent three"}),
-            ]
+    def fake_get_records(collection, ids=None):
+        assert (collection, ids) == ("docs_parents", ["p1", "p2", "p3"])
+        return [
+            ("p1", {"text": "Parent one"}),
+            ("p2", {"text": "Parent two"}),
+            ("p3", {"text": "Parent three"}),
+        ]
 
     first_page = [
-        SimpleNamespace(
-            payload={"text": f"p1 child {idx}", "parent_id": "p1", "child_idx": idx},
-            score=1.0 - idx / 100,
-        )
+        {"payload": {"text": f"p1 child {idx}", "parent_id": "p1", "child_idx": idx}, "score": 1.0 - idx / 100}
         for idx in range(15)
-    ] + [
-        SimpleNamespace(
-            payload={"text": "p2 child", "parent_id": "p2", "child_idx": 0},
-            score=0.80,
-        )
-    ]
-    second_page = [
-        SimpleNamespace(
-            payload={"text": "p3 child", "parent_id": "p3", "child_idx": 0},
-            score=0.70,
-        )
-    ]
+    ] + [{"payload": {"text": "p2 child", "parent_id": "p2", "child_idx": 0}, "score": 0.80}]
+    second_page = [{"payload": {"text": "p3 child", "parent_id": "p3", "child_idx": 0}, "score": 0.70}]
     offsets = []
 
-    def fake_query(**kwargs):
-        offsets.append(kwargs.get("offset"))
-        return first_page if kwargs.get("offset") == 0 else second_page
+    def fake_search(collection, vector, limit, score_threshold, offset=0):
+        offsets.append(offset)
+        return first_page if offset == 0 else second_page
 
     monkeypatch.setattr(retrieval, "get_embeddings", lambda *args, **kwargs: [[0.1, 0.2]])
-    monkeypatch.setattr(retrieval, "get_qdrant_client", lambda url: ParentClient())
-    monkeypatch.setattr(retrieval, "_qdrant_query_points_compat", fake_query)
+    monkeypatch.setattr(pg_store, "get_records", fake_get_records)
+    monkeypatch.setattr(pg_store, "search", fake_search)
 
-    chunks = retrieval.retrieve_chunks_smart(
-        "soru",
-        base_collection="docs",
-        k=3,
-        qdrant_url="http://qdrant",
-        embed_model="model-a",
-    )
+    chunks = retrieval.retrieve_chunks_smart("soru", base_collection="docs", k=3, embed_model="model-a")
 
     assert [chunk["parent_id"] for chunk in chunks] == ["p1", "p2", "p3"]
     assert chunks[0]["child_text"] == "p1 child 0"
     assert offsets == [0, 16]
-
 
 def test_retrieve_chunks_smart_skips_embedding_and_query_for_non_positive_k(monkeypatch) -> None:
     def fail_if_called(*args, **kwargs):
         raise AssertionError("retrieval dependency must not be called")
 
     monkeypatch.setattr(retrieval, "get_embeddings", fail_if_called)
-    monkeypatch.setattr(retrieval, "get_qdrant_client", fail_if_called)
+    monkeypatch.setattr(pg_store, "search", fail_if_called)
 
     assert retrieval.retrieve_chunks_smart("soru", base_collection="docs", k=0) == []
 
 
 def test_retrieve_chunks_deduplicates_results_and_preserves_scores(monkeypatch) -> None:
     calls = {}
-    fake_client = object()
 
     def fake_get_embeddings(texts, model, timeout):
         calls["embeddings"] = {"texts": texts, "model": model, "timeout": timeout}
         return [[0.1, 0.2, 0.3]]
 
-    def fake_get_qdrant_client(url):
-        calls["client_url"] = url
-        return fake_client
-
-    def fake_query(**kwargs):
-        calls["query"] = kwargs
+    def fake_search(collection, vector, limit, score_threshold, offset=0):
+        calls["query"] = (collection, vector, limit, score_threshold)
         return [
             {"payload": {"text": "Alpha beta"}, "score": 0.91},
-            SimpleNamespace(payload={"text": " Alpha\nbeta "}, score=0.89),
-            SimpleNamespace(payload={"text": "Gamma"}, score=0.77),
+            {"payload": {"text": " Alpha\nbeta "}, "score": 0.89},
+            {"payload": {"text": "Gamma"}, "score": 0.77},
             {"payload": {"text": "   "}, "score": 0.1},
         ]
 
     monkeypatch.setattr(retrieval, "get_embeddings", fake_get_embeddings)
-    monkeypatch.setattr(retrieval, "get_qdrant_client", fake_get_qdrant_client)
-    monkeypatch.setattr(retrieval, "_qdrant_query_points_compat", fake_query)
+    monkeypatch.setattr(pg_store, "search", fake_search)
 
     chunks = retrieval.retrieve_chunks(
-        "soru",
-        collection_name="docs",
-        k=4,
-        qdrant_url="http://qdrant",
-        score_threshold=0.6,
-        embed_model="model-a",
+        "soru", collection_name="docs", k=4, score_threshold=0.6, embed_model="model-a"
     )
 
     assert chunks == [
         {"text": "Alpha beta", "score": 0.91},
         {"text": "Gamma", "score": 0.77},
     ]
-    assert calls["embeddings"] == {
-        "texts": ["soru"],
-        "model": "model-a",
-        "timeout": 300,
-    }
-    assert calls["client_url"] == "http://qdrant"
-    assert calls["query"] == {
-        "client": fake_client,
-        "collection_name": "docs",
-        "query_vector": [0.1, 0.2, 0.3],
-        "limit": 4,
-        "score_threshold": 0.6,
-        "run_id": calls["query"]["run_id"],
-        "location": "rag/retrieval.py:retrieve_chunks:query_dispatch",
-    }
-
+    assert calls["embeddings"] == {"texts": ["soru"], "model": "model-a", "timeout": 300}
+    assert calls["query"] == ("docs", [0.1, 0.2, 0.3], 4, 0.6)
 
 def test_retrieve_chunks_preserves_payload_metadata(monkeypatch) -> None:
-    fake_client = object()
-
     monkeypatch.setattr(
         retrieval, "get_embeddings", lambda texts, model, timeout: [[0.1, 0.2]]
     )
-    monkeypatch.setattr(retrieval, "get_qdrant_client", lambda url: fake_client)
     monkeypatch.setattr(
-        retrieval,
-        "_qdrant_query_points_compat",
-        lambda **kwargs: [
+        pg_store,
+        "search",
+        lambda *args, **kwargs: [
             {
                 "payload": {
                     "text": "Alpha beta",
@@ -1416,7 +1268,6 @@ def test_retrieve_chunks_preserves_payload_metadata(monkeypatch) -> None:
     chunks = retrieval.retrieve_chunks(
         "soru",
         collection_name="docs",
-        qdrant_url="http://qdrant",
         embed_model="model-a",
     )
 
@@ -1431,23 +1282,15 @@ def test_retrieve_chunks_preserves_payload_metadata(monkeypatch) -> None:
     ]
 
 
-def test_retrieve_parent_docs_preserves_hit_order_and_deduplicates_text() -> None:
-    class ParentClient:
-        def retrieve(self, **kwargs):
-            assert kwargs == {
-                "collection_name": "docs_parents",
-                "ids": ["p2", "p1", "p3"],
-                "with_payload": True,
-            }
-            return [
-                SimpleNamespace(id="p1", payload={"text": "Same text"}),
-                SimpleNamespace(id="p2", payload={"text": "First text"}),
-                {"id": "p3", "payload": {"text": " Same   text "}},
-            ]
+def test_retrieve_parent_docs_preserves_hit_order_and_deduplicates_text(monkeypatch) -> None:
+    def fake_get_records(collection, ids=None):
+        assert (collection, ids) == ("docs_parents", ["p2", "p1", "p3"])
+        return [("p1", {"text": "Same text"}), ("p2", {"text": "First text"}), ("p3", {"text": " Same   text "})]
 
-    docs = qdrant_store._retrieve_parent_docs(
-        client=ParentClient(),
-        collection_name="docs_parents",
+    monkeypatch.setattr(pg_store, "get_records", fake_get_records)
+
+    docs = pg_store._retrieve_parent_docs(
+        parent_collection="docs_parents",
         parent_ids_ordered=["p2", "p1", "p3"],
         child_info={
             "p2": {"child_text": "child two", "score": 0.8},
@@ -1461,24 +1304,17 @@ def test_retrieve_parent_docs_preserves_hit_order_and_deduplicates_text() -> Non
         {"text": "Same text", "child_text": "child one", "score": 0.7, "parent_id": "p1"},
     ]
 
+def test_retrieve_parent_docs_preserves_parent_and_child_metadata(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pg_store,
+        "get_records",
+        lambda collection, ids=None: [
+            ("p1", {"text": "Parent text", "source": "/docs/manual.pdf", "block_idx": 9})
+        ],
+    )
 
-def test_retrieve_parent_docs_preserves_parent_and_child_metadata() -> None:
-    class ParentClient:
-        def retrieve(self, **kwargs):
-            return [
-                SimpleNamespace(
-                    id="p1",
-                    payload={
-                        "text": "Parent text",
-                        "source": "/docs/manual.pdf",
-                        "block_idx": 9,
-                    },
-                )
-            ]
-
-    docs = qdrant_store._retrieve_parent_docs(
-        client=ParentClient(),
-        collection_name="docs_parents",
+    docs = pg_store._retrieve_parent_docs(
+        parent_collection="docs_parents",
         parent_ids_ordered=["p1"],
         child_info={
             "p1": {
@@ -1512,11 +1348,10 @@ def test_bm25_retrieve_chunks_excludes_non_positive_scores(monkeypatch) -> None:
 
     monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
     monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
-    monkeypatch.setattr(bm25, "get_qdrant_client", lambda url: object())
     monkeypatch.setattr(
-        bm25,
-        "_scroll_all_payloads",
-        lambda client, collection_name: [
+        pg_store,
+        "get_records",
+        _records([
             {
                 "text": "Alpha beta",
                 "source": "/docs/manual.pdf",
@@ -1535,14 +1370,13 @@ def test_bm25_retrieve_chunks_excludes_non_positive_scores(monkeypatch) -> None:
                 "page": 6,
                 "chunk": 0,
             },
-        ],
+        ]),
     )
 
     chunks = bm25.retrieve_chunks_bm25(
         "alpha",
         collection_name="docs",
         k=3,
-        qdrant_url="http://qdrant",
     )
 
     assert chunks == [
@@ -1580,18 +1414,17 @@ def test_bm25_reuses_index_for_same_collection(monkeypatch) -> None:
         def get_scores(self, query):
             return [1.0]
 
-    def fake_scroll(client, collection_name):
+    def fake_records(collection_name, ids=None, source=None):
         calls["scroll"] += 1
-        return [{"text": "Alpha", "source": "doc.pdf"}]
+        return [("1", {"text": "Alpha", "source": "doc.pdf"})]
 
     bm25._BM25_CACHE.clear()
     monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
     monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
-    monkeypatch.setattr(bm25, "get_qdrant_client", lambda url: object())
-    monkeypatch.setattr(bm25, "_scroll_all_payloads", fake_scroll)
+    monkeypatch.setattr(pg_store, "get_records", fake_records)
 
-    bm25.retrieve_chunks_bm25("alpha", collection_name="docs", qdrant_url="http://qdrant")
-    bm25.retrieve_chunks_bm25("alpha", collection_name="docs", qdrant_url="http://qdrant")
+    bm25.retrieve_chunks_bm25("alpha", collection_name="docs")
+    bm25.retrieve_chunks_bm25("alpha", collection_name="docs")
 
     assert calls == {"scroll": 1, "build": 1}
 
@@ -1606,20 +1439,19 @@ def test_bm25_cache_isolated_by_collection_and_explicitly_invalidated(monkeypatc
         def get_scores(self, query):
             return [1.0]
 
-    def fake_scroll(client, collection_name):
+    def fake_records(collection_name, ids=None, source=None):
         calls["scroll"] += 1
-        return [{"text": collection_name, "source": "doc.pdf"}]
+        return [("1", {"text": collection_name, "source": "doc.pdf"})]
 
     bm25._BM25_CACHE.clear()
     monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
     monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
-    monkeypatch.setattr(bm25, "get_qdrant_client", lambda url: object())
-    monkeypatch.setattr(bm25, "_scroll_all_payloads", fake_scroll)
+    monkeypatch.setattr(pg_store, "get_records", fake_records)
 
-    bm25.retrieve_chunks_bm25("query", collection_name="docs-a", qdrant_url="http://qdrant")
-    bm25.retrieve_chunks_bm25("query", collection_name="docs-b", qdrant_url="http://qdrant")
-    bm25.invalidate_bm25_cache("http://qdrant", "docs-a")
-    bm25.retrieve_chunks_bm25("query", collection_name="docs-a", qdrant_url="http://qdrant")
+    bm25.retrieve_chunks_bm25("query", collection_name="docs-a")
+    bm25.retrieve_chunks_bm25("query", collection_name="docs-b")
+    bm25.invalidate_bm25_cache("docs-a")
+    bm25.retrieve_chunks_bm25("query", collection_name="docs-a")
 
     assert calls == {"scroll": 3, "build": 3}
 
@@ -1634,21 +1466,19 @@ def test_bm25_retrieve_chunks_returns_empty_when_all_scores_are_zero(monkeypatch
 
     monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
     monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
-    monkeypatch.setattr(bm25, "get_qdrant_client", lambda url: object())
     monkeypatch.setattr(
-        bm25,
-        "_scroll_all_payloads",
-        lambda client, collection_name: [
+        pg_store,
+        "get_records",
+        _records([
             {"text": "Alpha beta", "source": "/docs/manual.pdf"},
             {"text": "Gamma delta", "source": "/docs/other.pdf"},
-        ],
+        ]),
     )
 
     chunks = bm25.retrieve_chunks_bm25(
         "missing",
         collection_name="docs",
         k=2,
-        qdrant_url="http://qdrant",
     )
 
     assert chunks == []
@@ -1671,21 +1501,19 @@ def test_bm25_smart_returns_empty_when_all_child_scores_are_zero(monkeypatch) ->
 
     monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
     monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
-    monkeypatch.setattr(bm25, "get_qdrant_client", lambda url: FakeClient())
     monkeypatch.setattr(
-        bm25,
-        "_scroll_all_payloads",
-        lambda client, collection_name: [
+        pg_store,
+        "get_records",
+        _records([
             {"text": "Alpha beta", "parent_id": "p1"},
             {"text": "Gamma delta", "parent_id": "p2"},
-        ],
+        ]),
     )
 
     chunks = bm25.retrieve_chunks_bm25_smart(
         "missing",
         base_collection="docs",
         k=2,
-        qdrant_url="http://qdrant",
     )
 
     assert chunks == []
@@ -1699,34 +1527,27 @@ def test_bm25_smart_scans_past_duplicate_children_to_fill_unique_parent_k(monkey
         def get_scores(self, query):
             return [10.0, 9.0, 8.0, 7.0]
 
-    class FakeClient:
-        def retrieve(self, **kwargs):
-            assert kwargs["ids"] == ["p1", "p2", "p3"]
-            return [
-                SimpleNamespace(id="p1", payload={"text": "Parent one"}),
-                SimpleNamespace(id="p2", payload={"text": "Parent two"}),
-                SimpleNamespace(id="p3", payload={"text": "Parent three"}),
-            ]
+    def fake_parents(client_free_collection, ids=None):
+        assert ids == ["p1", "p2", "p3"]
+        return [("p1", {"text": "Parent one"}), ("p2", {"text": "Parent two"}), ("p3", {"text": "Parent three"})]
 
     monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
     monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
-    monkeypatch.setattr(bm25, "get_qdrant_client", lambda url: FakeClient())
     monkeypatch.setattr(
-        bm25,
-        "_scroll_all_payloads",
-        lambda client, collection_name: [
+        pg_store,
+        "get_records",
+        _by_ids(fake_parents, [
             {"text": "p1 first", "parent_id": "p1", "child_idx": 0},
             {"text": "p1 second", "parent_id": "p1", "child_idx": 1},
             {"text": "p2 first", "parent_id": "p2", "child_idx": 0},
             {"text": "p3 first", "parent_id": "p3", "child_idx": 0},
-        ],
+        ]),
     )
 
     chunks = bm25.retrieve_chunks_bm25_smart(
         "query",
         base_collection="docs",
         k=3,
-        qdrant_url="http://qdrant",
     )
 
     assert [chunk["parent_id"] for chunk in chunks] == ["p1", "p2", "p3"]
@@ -1768,7 +1589,6 @@ def test_run_full_pipeline_marks_empty_rag_context_and_variant(monkeypatch) -> N
     rows = pipeline.run_full_pipeline(
         csv_path="input.csv",
         collection_name="docs",
-        qdrant_url="http://qdrant",
         k=3,
         qa_model="qwen3:1.7b",
         rag_mode="rag",
@@ -1812,7 +1632,6 @@ def test_run_full_pipeline_marks_empty_bm25_context(monkeypatch) -> None:
     rows = pipeline.run_full_pipeline(
         csv_path="input.csv",
         collection_name="docs",
-        qdrant_url="http://qdrant",
         k=3,
         qa_model="qwen3:1.7b",
         rag_mode="rag",

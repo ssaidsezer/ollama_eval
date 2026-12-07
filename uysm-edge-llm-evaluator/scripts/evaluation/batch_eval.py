@@ -39,7 +39,7 @@ from pipeline import (  # noqa: E402
     unload_model,
     write_results_to_csv,
 )
-from rag.config import DEFAULT_COLLECTION_NAME, QDRANT_URL  # noqa: E402
+from rag.config import DEFAULT_COLLECTION_NAME  # noqa: E402
 from web_backend.compat import list_ollama_models  # noqa: E402
 
 
@@ -90,8 +90,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--exclude", default="", help="Virgülle ayrılmış hariç tutulan modeller.")
     p.add_argument("--list-models", action="store_true", help="Sadece kurulu modelleri listele.")
 
-    p.add_argument("--collection", default=os.getenv("QDRANT_COLLECTION", DEFAULT_COLLECTION_NAME))
-    p.add_argument("--qdrant-url", default=os.getenv("QDRANT_URL", QDRANT_URL))
+    p.add_argument("--collection", default=DEFAULT_COLLECTION_NAME)
     p.add_argument("--embed-model", default=os.getenv("EMBED_MODEL", ""))
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--score-threshold", type=float, default=0.55)
@@ -199,7 +198,6 @@ def _run(args, out_dir, ckpt_dir, final_csv, errors_log, log_fp) -> int:
                 run_full_pipeline,
                 csv_path=args.csv,
                 collection_name=args.collection,
-                qdrant_url=args.qdrant_url,
                 eval_model=args.eval_model or "",
                 k=args.k,
                 openai_client=openai_client,

@@ -241,7 +241,7 @@ def run_chat_eval(req: ChatEvalRequest, all_models: List[str]) -> ChatEvalRespon
             )
         else:
             chunk_warning = (
-                f"Qdrant'ta bu sorgu için score_threshold={req.score_threshold:.2f} "
+                f"Veritabanında bu sorgu için score_threshold={req.score_threshold:.2f} "
                 "üstünde chunk bulunamadı. Threshold'u düşürmeyi deneyin."
             )
 

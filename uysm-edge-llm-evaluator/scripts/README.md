@@ -27,7 +27,7 @@ python -m playwright install chromium
 | QA | `qa/gen_qa_from_images.py` | Generate QA candidates from rendered pages | `python scripts/qa/gen_qa_from_images.py --help` | generation cache/results |
 | QA | `qa/gen_qa_render.py` | Render source PDFs into page chunks | `python scripts/qa/gen_qa_render.py --help` | image chunks/manifest |
 | QA | `qa/validate_rag_blind_test.py` | Validate/project the blind-test dataset | `python scripts/qa/validate_rag_blind_test.py --help` | outputs unless `--check-only` |
-| RAG | `rag/check_index_integrity.py` | Read-only Qdrant index integrity check | `python scripts/rag/check_index_integrity.py --help` | no |
+| RAG | `rag/check_index_integrity.py` | Read-only database index integrity check | `python scripts/rag/check_index_integrity.py --help` | no |
 | Experiments | `experiments/run_speculative_ablation.py` | Remote speculative-decoding ablation | `python scripts/experiments/run_speculative_ablation.py --help` | remote service and result directory |
 | Ops | `ops/verify_web_api.py` | Web API smoke verification | `python scripts/ops/verify_web_api.py` | no repository files |
 | Reporting | `reporting/generate_consolidated_report.py` | Generate the consolidated evaluation PDF | `python scripts/reporting/generate_consolidated_report.py` | `output/pdf/uysm_consolidated_evaluation_report.pdf` |

@@ -45,7 +45,7 @@ export default function App() {
           RAG + Değerlendirme Pipeline
         </Typography>
         <Typography variant="body1" color="text.secondary" sx={{ mb: 2 }}>
-          PDF tabanlı Türkçe RAG sistemi: PDF&apos;leri Qdrant&apos;a indeksle (Ollama embedding ile),
+          PDF tabanlı Türkçe RAG sistemi: PDF&apos;leri PostgreSQL&apos;e (pgvector) indeksle (Ollama embedding ile),
           CSV&apos;den soruları değerlendir, cevapları Ollama ile üret ve değerlendir.
         </Typography>
 

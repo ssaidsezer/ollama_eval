@@ -16,7 +16,7 @@ def _normalize_text_for_dedup(text: str) -> str:
 def _chunk_id(source: str, page: int, chunk_index: int) -> str:
     """
     Aynı PDF tekrar indekslendiğinde point ID sabit kalsın.
-    Böylece Qdrant upsert duplicate eklemek yerine güncelleme yapar.
+    Satır anahtarı (document_id, id) olduğu için her yükleme kendi satırlarını yazar.
     """
     raw = f"{source}|{page}|{chunk_index}"
     digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()

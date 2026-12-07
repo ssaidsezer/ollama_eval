@@ -5,7 +5,7 @@ It includes a FastAPI backend, a React frontend, and Python utilities for PDF in
 
 ## What This Project Does
 
-- Index PDF documents into Qdrant
+- Index PDF documents into PostgreSQL (pgvector), keeping the files in MinIO
 - Retrieve context with vector search or BM25
 - Generate answers with Ollama models
 - Evaluate answers with DeepSeek, OpenAI, or a local Ollama model
@@ -15,7 +15,8 @@ It includes a FastAPI backend, a React frontend, and Python utilities for PDF in
 
 - Backend: FastAPI, Python
 - Frontend: React, TypeScript, Vite, MUI
-- Retrieval: Qdrant, BM25
+- Retrieval: pgvector, BM25
+- Files: MinIO (S3)
 - Model runtime: Ollama
 - Evaluation: DeepSeek/OpenAI API or local Ollama
 
@@ -25,7 +26,7 @@ Before running the project, make sure these are available:
 
 - Python 3
 - Node.js and npm
-- Qdrant
+- PostgreSQL 16 with pgvector and MinIO (see `deploy/orin/README.md`)
 - Ollama
 
 ## Environment
@@ -34,8 +35,9 @@ The backend reads values from a root `.env` file if you use one.
 Useful variables:
 
 - `OLLAMA_BASE_URL`
-- `QDRANT_URL`
-- `QDRANT_COLLECTION`
+- `PG_DSN`
+- `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET`
+- `RAG_COLLECTION`
 - `DEEPSEEK_API_KEY`
 - `DEEPSEEK_EVAL_MODEL_NAME`
 - `OPENAI_API_KEY`
@@ -77,7 +79,12 @@ The frontend will usually run on `http://localhost:5173`.
 
 ## Run Order
 
-1. Start Qdrant
+1. Open the SSH tunnel to PostgreSQL and MinIO:
+
+   ```bash
+   ssh -N -L 5433:127.0.0.1:5433 -L 9000:127.0.0.1:9000 odine@192.168.0.129
+   ```
+
 2. Start Ollama
 3. Run the backend with `uvicorn`
 4. Run the frontend with `npm run dev`
@@ -85,10 +92,14 @@ The frontend will usually run on `http://localhost:5173`.
 ## Basic Usage
 
 1. Open the frontend in your browser
-2. Check connection status for Ollama and Qdrant
+2. Check connection status for Ollama, PostgreSQL and MinIO
 3. Upload and index PDFs
 4. Run chat or CSV evaluation
 5. Review results in the UI
+
+## Nothing Is Deleted
+
+The application never deletes rows or files. Uploading a file with the same name into the same collection hides the previous version, and "hide collection" only sets `hidden_at`.
 
 ## RAG Retrieval Contracts
 
@@ -106,11 +117,11 @@ The `k` parameter has a mode-specific meaning:
 
 BM25 results with `score <= 0` are not supplied to the answer model. If every BM25 score is non-positive, retrieval is empty and the exported row uses `rag_context_status=empty` with `retrieved_chunks=[]`.
 
-BM25 corpora and indexes are cached in the backend process, with at most eight collection entries. Successful indexing invalidates the affected cache entry. If Qdrant is changed by another process, restart the backend or explicitly call `invalidate_bm25_cache()` before relying on BM25 results.
+BM25 corpora and indexes are cached in the backend process, with at most eight collection entries. Successful indexing invalidates the affected cache entry. If the database is changed by another process, restart the backend or explicitly call `invalidate_bm25_cache()` before relying on BM25 results.
 
 ## Smart Index Integrity
 
-Smart RAG requires every child to reference an existing parent and every parent to have at least one child. Check the current collections without modifying Qdrant:
+Smart RAG requires every child to reference an existing parent and every parent to have at least one child. Check the current collections without modifying the database:
 
 ```bash
 .venv312/bin/python scripts/rag/check_index_integrity.py \
@@ -122,7 +133,7 @@ Smart RAG requires every child to reference an existing parent and every parent 
 
 Use `--json` for machine-readable output. The command exits with status `0` when the collection is consistent and status `1` when it finds orphan children, parents without children, or mismatched source sets.
 
-`--rebuild-source PATH` is a mutating operation. Use it only after selecting and verifying the exact source PDF and confirming the embedding model, boundary model, Ollama URL, Qdrant URL, and target base collection. The default command above is read-only.
+`--rebuild-source PATH` is a mutating operation. Use it only after selecting and verifying the exact source PDF and confirming the embedding model, boundary model, Ollama URL, database, and target base collection. The default command above is read-only.
 
 ## RAG Ablation Notes
 
@@ -147,4 +158,4 @@ Run a small retrieval-only gate before a full answer-generation ablation. For id
 
 - The frontend uses `VITE_API_BASE` if you want to override the API base URL.
 - By default, the frontend can work with the FastAPI backend through the Vite setup.
-- Make sure Ollama and Qdrant are reachable before starting evaluations or indexing.
+- Make sure Ollama, PostgreSQL and MinIO are reachable before starting evaluations or indexing.

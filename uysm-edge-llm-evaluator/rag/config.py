@@ -12,11 +12,14 @@ load_dotenv(WORKSPACE_DIR / ".env", override=True)
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "")
 OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "").strip()
-QDRANT_URL = os.getenv("QDRANT_URL", "")
-DEFAULT_COLLECTION_NAME = os.getenv("QDRANT_COLLECTION", "uysm")
+DEFAULT_COLLECTION_NAME = os.getenv("RAG_COLLECTION", "uysm")
+PG_DSN = os.getenv("PG_DSN", "")
+S3_ENDPOINT = os.getenv("S3_ENDPOINT", "")
+S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "")
+S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
+S3_BUCKET = os.getenv("S3_BUCKET", "uysm-documents")
 
 EMBED_BATCH_SIZE = 50
-QDRANT_BATCH_SIZE = 100
 
 SMART_PARENT_BLOCK_SIZE: int = int(os.getenv("SMART_PARENT_SIZE", "3000"))
 SMART_CHILD_SIZE: int = int(os.getenv("SMART_CHILD_SIZE", "500"))

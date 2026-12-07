@@ -12,7 +12,6 @@ class HealthResponse(BaseModel):
 
 
 class AppConfigResponse(BaseModel):
-    qdrant_url: str
     default_collection_name: str
     ollama_base_url: str
     indexing_ollama_base_url: str
@@ -41,8 +40,10 @@ class MonitorStats(BaseModel):
 
 
 class ConnectionStatusResponse(BaseModel):
-    qdrant_ok: bool
-    qdrant_message: str
+    db_ok: bool
+    db_message: str
+    s3_ok: bool
+    s3_message: str
     ollama_ok: bool
     ollama_message: str
     monitor: Optional[MonitorStats] = None

@@ -11,14 +11,10 @@ try:
 except ImportError:
     _BM25_AVAILABLE = False
 
+from . import pg_store
 from .chunking import _normalize_text_for_dedup
-from .config import DEFAULT_COLLECTION_NAME, QDRANT_URL
-from .qdrant_store import (
-    _retrieve_parent_docs,
-    _scroll_all_payloads,
-    _select_unique_parent_hits,
-    get_qdrant_client,
-)
+from .config import DEFAULT_COLLECTION_NAME
+from .pg_store import _retrieve_parent_docs, _select_unique_parent_hits
 
 
 _TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
@@ -32,7 +28,8 @@ class _CachedBM25Index:
     index: object | None
 
 
-_BM25_CACHE: OrderedDict[tuple[str, str], _CachedBM25Index] = OrderedDict()
+# shortcut: per-process cache; restart the backend if another process changes the collections.
+_BM25_CACHE: OrderedDict[str, _CachedBM25Index] = OrderedDict()
 
 
 def _bm25_tokenize(text: str) -> List[str]:
@@ -40,31 +37,29 @@ def _bm25_tokenize(text: str) -> List[str]:
     return _TOKEN_RE.findall(text.casefold())
 
 
-def _bm25_cache_key(qdrant_url: str, collection_name: str) -> tuple[str, str]:
-    return ((qdrant_url or QDRANT_URL).rstrip("/"), collection_name)
-
-
-def _get_bm25_index(qdrant_url: str, collection_name: str) -> _CachedBM25Index:
-    key = _bm25_cache_key(qdrant_url, collection_name)
-    cached = _BM25_CACHE.get(key)
+def _get_bm25_index(collection_name: str) -> _CachedBM25Index:
+    cached = _BM25_CACHE.get(collection_name)
     if cached is not None:
-        _BM25_CACHE.move_to_end(key)
+        _BM25_CACHE.move_to_end(collection_name)
         return cached
 
-    client = get_qdrant_client(url=qdrant_url)
-    payloads = tuple(dict(payload) for payload in _scroll_all_payloads(client, collection_name))
+    payloads = tuple(payload for _id, payload in pg_store.get_records(collection_name))
     corpus_texts = tuple(str(payload.get("text", "")) for payload in payloads)
     index = _BM25Okapi([_bm25_tokenize(text) for text in corpus_texts]) if payloads else None
     cached = _CachedBM25Index(payloads=payloads, corpus_texts=corpus_texts, index=index)
-    _BM25_CACHE[key] = cached
-    _BM25_CACHE.move_to_end(key)
+    _BM25_CACHE[collection_name] = cached
+    _BM25_CACHE.move_to_end(collection_name)
     while len(_BM25_CACHE) > _BM25_CACHE_MAX_ENTRIES:
         _BM25_CACHE.popitem(last=False)
     return cached
 
 
-def invalidate_bm25_cache(qdrant_url: str, collection_name: str) -> None:
-    _BM25_CACHE.pop(_bm25_cache_key(qdrant_url, collection_name), None)
+def invalidate_bm25_cache(collection_name: str | None = None) -> None:
+    """Drop one collection's index, or all of them."""
+    if collection_name is None:
+        _BM25_CACHE.clear()
+    else:
+        _BM25_CACHE.pop(collection_name, None)
 
 
 def _with_payload_metadata(base: dict, payload: dict, fields: tuple[str, ...]) -> dict:
@@ -93,7 +88,6 @@ def retrieve_chunks_bm25(
     question: str,
     collection_name: str = DEFAULT_COLLECTION_NAME,
     k: int = 5,
-    qdrant_url: str = QDRANT_URL,
 ) -> List[dict]:
     """
     Klasik koleksiyondan tüm chunk'ları çekip BM25 ile sıralar.
@@ -102,7 +96,7 @@ def retrieve_chunks_bm25(
     if not _BM25_AVAILABLE:
         raise RuntimeError("rank-bm25 paketi yüklü değil. `pip install rank-bm25` komutunu çalıştırın.")
 
-    cached = _get_bm25_index(qdrant_url, collection_name)
+    cached = _get_bm25_index(collection_name)
     payloads = cached.payloads
     if not payloads:
         return []
@@ -135,7 +129,6 @@ def retrieve_chunks_bm25_smart(
     question: str,
     base_collection: str = DEFAULT_COLLECTION_NAME,
     k: int = 5,
-    qdrant_url: str = QDRANT_URL,
 ) -> List[dict]:
     """
     Smart koleksiyonundan BM25 ile children içinde arama yapar,
@@ -147,7 +140,7 @@ def retrieve_chunks_bm25_smart(
     children_col = f"{base_collection}_children"
     parents_col = f"{base_collection}_parents"
 
-    cached = _get_bm25_index(qdrant_url, children_col)
+    cached = _get_bm25_index(children_col)
     child_payloads = cached.payloads
     if not child_payloads:
         return []
@@ -175,5 +168,4 @@ def retrieve_chunks_bm25_smart(
     if not parent_ids_ordered:
         return []
 
-    client = get_qdrant_client(url=qdrant_url)
-    return _retrieve_parent_docs(client, parents_col, parent_ids_ordered, child_info)
+    return _retrieve_parent_docs(parents_col, parent_ids_ordered, child_info)

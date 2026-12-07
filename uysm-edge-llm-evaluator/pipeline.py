@@ -16,7 +16,7 @@ from prompts import (
     build_rag_prompt,
 )
 from rag.bm25 import retrieve_chunks_bm25, retrieve_chunks_bm25_smart
-from rag.config import DEFAULT_COLLECTION_NAME, QDRANT_URL
+from rag.config import DEFAULT_COLLECTION_NAME
 from rag.retrieval import (
     retrieve_chunks,
     retrieve_chunks_smart,
@@ -810,7 +810,6 @@ def evaluate_answer_any(
 def run_full_pipeline(
     csv_path: str,
     collection_name: str = DEFAULT_COLLECTION_NAME,
-    qdrant_url: str = QDRANT_URL,
     eval_model: str = EVAL_MODEL_NAME,
     k: int = 5,
     openai_client: Optional[OpenAI] = None,
@@ -849,7 +848,7 @@ def run_full_pipeline(
     """
     High-level helper:
       - Load questions from CSV.
-      - For each question, retrieve context from Qdrant (via Ollama embeddings).
+      - For each question, retrieve context from PostgreSQL (via Ollama embeddings).
       - Ask Ollama for an answer.
       - Evaluate the answer and return flat dict rows.
 
@@ -902,7 +901,6 @@ def run_full_pipeline(
                     generated_rows = run_full_pipeline(
                         csv_path=csv_path,
                         collection_name=collection_name,
-                        qdrant_url=qdrant_url,
                         eval_model=eval_model,
                         k=k,
                         openai_client=openai_client,
@@ -1041,21 +1039,18 @@ def run_full_pipeline(
                         question=question,
                         base_collection=collection_name,
                         k=k,
-                        qdrant_url=qdrant_url,
                     )
                 else:
                     chunks = retrieve_chunks_bm25(
                         question=question,
                         collection_name=collection_name,
                         k=k,
-                        qdrant_url=qdrant_url,
                     )
             elif smart_chunking:
                 chunks = retrieve_chunks_smart(
                     question=question,
                     base_collection=collection_name,
                     k=k,
-                    qdrant_url=qdrant_url,
                     score_threshold=score_threshold,
                     embed_model=embed_model or None,
                     embedding_timeout=embedding_timeout,
@@ -1065,7 +1060,6 @@ def run_full_pipeline(
                     question=question,
                     collection_name=collection_name,
                     k=k,
-                    qdrant_url=qdrant_url,
                     score_threshold=score_threshold,
                     embed_model=embed_model or None,
                     embedding_timeout=embedding_timeout,
@@ -1284,7 +1278,6 @@ if __name__ == "__main__":
         csv_path=args.csv_path,
         k=args.k,
         openai_client=client,
-        qdrant_url=QDRANT_URL,
     )
     written = write_results_to_csv(rows_, args.output_path)
     print(f"Wrote {written} rows to {args.output_path}")

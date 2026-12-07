@@ -41,11 +41,10 @@ export function ConnectionHeader() {
   return (
     <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: 'wrap' }}>
       <Box sx={{ flex: '1 1 200px', minWidth: 180 }}>
-        {d.qdrant_ok ? (
-          <Alert severity="success">{d.qdrant_message}</Alert>
-        ) : (
-          <Alert severity="error">{d.qdrant_message}</Alert>
-        )}
+        <Alert severity={d.db_ok ? 'success' : 'error'}>{d.db_message}</Alert>
+      </Box>
+      <Box sx={{ flex: '1 1 200px', minWidth: 180 }}>
+        <Alert severity={d.s3_ok ? 'success' : 'error'}>{d.s3_message}</Alert>
       </Box>
       <Box sx={{ flex: '1 1 200px', minWidth: 180 }}>
         {d.ollama_ok ? (

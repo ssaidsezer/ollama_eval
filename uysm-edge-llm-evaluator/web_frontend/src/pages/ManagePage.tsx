@@ -21,7 +21,11 @@ export function ManagePage() {
   })
   const colQ = useQuery({
     queryKey: ['collections'],
-    queryFn: async () => (await api.get('/api/qdrant/collections')).data,
+    queryFn: async () => (await api.get('/api/collections')).data,
+  })
+  const docQ = useQuery({
+    queryKey: ['documents'],
+    queryFn: async () => (await api.get('/api/documents')).data,
   })
 
   const [newModel, setNewModel] = useState('')
@@ -32,6 +36,8 @@ export function ManagePage() {
 
   const allNames: string[] = rawQ.data?.models ?? []
   const collections: string[] = colQ.data?.collections ?? []
+  const documents: { id: string; source: string; collection: string; created_at: string }[] =
+    docQ.data?.documents ?? []
 
   const pullMut = useMutation({
     mutationFn: async () => (await api.post('/api/ollama/models/pull', { name: newModel.trim() })).data,
@@ -56,13 +62,14 @@ export function ManagePage() {
     },
   })
 
-  const delCollMut = useMutation({
+  const hideCollMut = useMutation({
     mutationFn: async () => {
       const name = delColl || collections[0] || ''
-      return (await api.delete(`/api/qdrant/collections/${encodeURIComponent(name)}`)).data
+      return (await api.post(`/api/collections/${encodeURIComponent(name)}/hide`)).data
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['collections'] })
+      void qc.invalidateQueries({ queryKey: ['documents'] })
       void qc.invalidateQueries({ queryKey: ['col-opts'] })
       setConfirmColl(false)
     },
@@ -124,7 +131,7 @@ export function ManagePage() {
       </Box>
 
       <Box sx={{ flex: 1 }}>
-        <Typography variant="h6">Qdrant Koleksiyon Yönetimi</Typography>
+        <Typography variant="h6">Koleksiyon Yönetimi</Typography>
         {colQ.data?.error && <Alert severity="error">{colQ.data.error}</Alert>}
         {!colQ.data?.error && collections.length === 0 && (
           <Alert severity="info">Hiç koleksiyon yok.</Alert>
@@ -135,7 +142,7 @@ export function ManagePage() {
             <TextField
               select
               fullWidth
-              label="Silinecek koleksiyon"
+              label="Gizlenecek koleksiyon"
               value={delColl || collections[0]}
               onChange={(e) => setDelColl(e.target.value)}
               sx={{ mt: 1 }}
@@ -147,10 +154,42 @@ export function ManagePage() {
               ))}
             </TextField>
             <Button color="error" sx={{ mt: 1 }} onClick={() => setConfirmColl(true)}>
-              Koleksiyonu Sil
+              Koleksiyonu Gizle
             </Button>
           </>
         )}
+        {hideCollMut.data && (
+          <Alert severity={hideCollMut.data.success ? 'success' : 'error'} sx={{ mt: 1 }}>
+            {hideCollMut.data.message}
+          </Alert>
+        )}
+
+        <Typography variant="h6" sx={{ mt: 3 }}>
+          Belgeler
+        </Typography>
+        {docQ.data?.error && <Alert severity="error">{docQ.data.error}</Alert>}
+        {!docQ.data?.error && documents.length === 0 && <Alert severity="info">Hiç belge yok.</Alert>}
+        <Stack spacing={1} sx={{ mt: 1 }}>
+          {documents.map((d) => (
+            <Stack key={d.id} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <Box sx={{ flex: 1, minWidth: 0, wordBreak: 'break-word' }}>
+                <Typography variant="body2">{d.source}</Typography>
+                <Typography variant="caption" color="text.secondary">
+                  {d.collection} · {new Date(d.created_at).toLocaleString('tr-TR')}
+                </Typography>
+              </Box>
+              <Button
+                size="small"
+                href={`${api.defaults.baseURL ?? ''}/api/documents/${d.id}/file`}
+                target="_blank"
+                rel="noopener"
+                aria-label={`${d.source} dosyasını aç`}
+              >
+                Aç
+              </Button>
+            </Stack>
+          ))}
+        </Stack>
       </Box>
 
       <Dialog open={confirmModel} onClose={() => setConfirmModel(false)}>
@@ -171,18 +210,18 @@ export function ManagePage() {
       </Dialog>
 
       <Dialog open={confirmColl} onClose={() => setConfirmColl(false)}>
-        <DialogTitle>Koleksiyon silinsin mi?</DialogTitle>
+        <DialogTitle>Koleksiyon gizlensin mi?</DialogTitle>
         <DialogContent>
-          <strong>{delColl || collections[0]}</strong> ve tüm içeriği silinecek.
+          <strong>{delColl || collections[0]}</strong>: Veri silinmez, aramalardan ve listeden kalkar.
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setConfirmColl(false)}>İptal</Button>
           <Button
             color="error"
-            onClick={() => delCollMut.mutate()}
-            disabled={delCollMut.isPending}
+            onClick={() => hideCollMut.mutate()}
+            disabled={hideCollMut.isPending}
           >
-            Evet, Sil
+            Evet, Gizle
           </Button>
         </DialogActions>
       </Dialog>

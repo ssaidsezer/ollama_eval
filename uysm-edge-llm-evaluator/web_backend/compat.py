@@ -1,4 +1,4 @@
-"""Shared helpers for Ollama/Qdrant HTTP calls and collection naming (HTTP + pure logic)."""
+"""Shared helpers for Ollama HTTP calls, collection management and collection naming (HTTP + pure logic)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from typing import List, Tuple
 import requests
 from dotenv import load_dotenv
 
-from rag.config import DEFAULT_COLLECTION_NAME, QDRANT_URL
+from rag import pg_store
+from rag.bm25 import invalidate_bm25_cache
+from rag.config import DEFAULT_COLLECTION_NAME
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(WORKSPACE_DIR / ".env", override=True)
@@ -18,10 +20,6 @@ load_dotenv(WORKSPACE_DIR / ".env", override=True)
 OLLAMA_ENV_MISSING_MSG = (
     "OLLAMA_BASE_URL ortam değişkeni tanımlı değil."
 )
-
-
-def _qdrant_base_url() -> str:
-    return os.environ.get("QDRANT_URL", QDRANT_URL)
 
 
 def get_ollama_base_url() -> str:
@@ -207,30 +205,22 @@ def delete_ollama_model(model_name: str) -> tuple[bool, str]:
         return False, f"Silme sırasında hata: {e}"
 
 
-def list_qdrant_collections() -> tuple[List[str], str]:
-    qdrant_url = _qdrant_base_url()
+def list_collections() -> tuple[List[str], str]:
     try:
-        resp = requests.get(f"{qdrant_url}/collections", timeout=10)
-        resp.raise_for_status()
-        data = resp.json() or {}
-        collections = [c["name"] for c in data.get("result", {}).get("collections", [])]
-        return collections, ""
-    except (requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            requests.exceptions.HTTPError) as e:
-        return [], f"Qdrant koleksiyonları listelenemedi: {e}"
+        return pg_store.list_collections(), ""
+    except Exception as e:
+        return [], f"Koleksiyonlar listelenemedi: {e}"
 
 
-def delete_qdrant_collection(collection_name: str) -> tuple[bool, str]:
-    qdrant_url = _qdrant_base_url()
+def hide_collection(collection_name: str) -> tuple[bool, str]:
     try:
-        resp = requests.delete(f"{qdrant_url}/collections/{collection_name}", timeout=30)
-        resp.raise_for_status()
-        return True, f"'{collection_name}' koleksiyonu başarıyla silindi."
-    except (requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            requests.exceptions.HTTPError) as e:
-        return False, f"Koleksiyon silme sırasında hata: {e}"
+        hidden = pg_store.hide_collection(collection_name)
+    except Exception as e:
+        return False, f"Koleksiyon gizlenemedi: {e}"
+    invalidate_bm25_cache()
+    if not hidden:
+        return False, f"'{collection_name}' koleksiyonu bulunamadı."
+    return True, f"'{collection_name}' gizlendi ({hidden} belge). Veri silinmedi."
 
 
 def list_all_ollama_model_names_raw() -> tuple[List[str], str]:

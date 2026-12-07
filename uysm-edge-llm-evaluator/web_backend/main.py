@@ -5,13 +5,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, List, Optional
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from pydantic import BaseModel, Field
 
@@ -32,12 +35,12 @@ from pipeline import (
 from prompts import DEFAULT_EVAL_SYSTEM_PROMPT
 from rag.config import (
     DEFAULT_COLLECTION_NAME,
-    QDRANT_URL,
     SMART_BOUNDARY_LLM_MODEL,
     SMART_CHILD_OVERLAP,
     SMART_CHILD_SIZE,
     SMART_PARENT_BLOCK_SIZE,
 )
+from rag import pg_store, s3_store
 from rag.indexing import index_pdfs
 from rag.smart_indexing import index_pdfs_smart
 
@@ -50,15 +53,15 @@ from web_backend.compat import (
     collection_name_full,
     collection_options_for_embed,
     delete_ollama_model,
-    delete_qdrant_collection,
     ensure_tmp_dir,
     get_monitor_base_url,
     get_monitor_stats,
     get_ollama_base_url,
+    hide_collection,
     list_all_ollama_model_names_raw,
+    list_collections,
     list_embedding_models,
     list_ollama_models,
-    list_qdrant_collections,
     pull_ollama_model,
     smart_collection_name_full,
 )
@@ -238,8 +241,7 @@ def health() -> HealthResponse:
 def config() -> AppConfigResponse:
     monitor_url = get_monitor_base_url()
     return AppConfigResponse(
-        qdrant_url=os.environ.get("QDRANT_URL", QDRANT_URL),
-        default_collection_name=os.environ.get("QDRANT_COLLECTION", DEFAULT_COLLECTION_NAME),
+        default_collection_name=DEFAULT_COLLECTION_NAME,
         ollama_base_url=get_ollama_base_url(),
         indexing_ollama_base_url=os.environ.get(
             "INDEXING_OLLAMA_BASE_URL",
@@ -259,18 +261,18 @@ def config() -> AppConfigResponse:
     )
 
 
+def _check(label: str, ping: Callable[[], None]) -> tuple[bool, str]:
+    try:
+        ping()
+    except Exception:
+        return False, f"{label} erişilemiyor"
+    return True, f"{label} bağlı"
+
+
 @app.get("/api/connection-status", response_model=ConnectionStatusResponse)
 def connection_status() -> ConnectionStatusResponse:
-    q_url = os.environ.get("QDRANT_URL", QDRANT_URL)
-    q_ok, q_msg = True, f"Qdrant bağlı ({q_url})"
-    try:
-        import requests
-
-        r = requests.get(f"{q_url}/collections", timeout=5)
-        r.raise_for_status()
-    except Exception:
-        q_ok = False
-        q_msg = f"Qdrant erişilemiyor ({q_url})"
+    db_ok, db_msg = _check("PostgreSQL", pg_store.ping)
+    s3_ok, s3_msg = _check("MinIO", s3_store.ping)
 
     o_base = get_ollama_base_url()
     o_ok, o_msg = False, "Ollama tanımlı değil"
@@ -287,8 +289,10 @@ def connection_status() -> ConnectionStatusResponse:
 
     stats, m_err = get_monitor_stats()
     return ConnectionStatusResponse(
-        qdrant_ok=q_ok,
-        qdrant_message=q_msg,
+        db_ok=db_ok,
+        db_message=db_msg,
+        s3_ok=s3_ok,
+        s3_message=s3_msg,
         ollama_ok=o_ok,
         ollama_message=o_msg,
         monitor=stats,
@@ -313,25 +317,49 @@ def api_embed_models() -> EmbeddingModelsResponse:
     return EmbeddingModelsResponse(models=models, error=err)
 
 
-@app.get("/api/qdrant/collections", response_model=CollectionsResponse)
+@app.get("/api/collections", response_model=CollectionsResponse)
 def api_collections() -> CollectionsResponse:
-    cols, err = list_qdrant_collections()
+    cols, err = list_collections()
     return CollectionsResponse(collections=cols, error=err)
 
 
 @app.get("/api/collection-options")
 def api_collection_options(embed_model: str) -> dict:
-    cols, err = list_qdrant_collections()
+    cols, err = list_collections()
     if err:
         return {"classic": [], "smart_bases": [], "error": err}
     classic, smart = collection_options_for_embed(cols, embed_model)
     return {"classic": classic, "smart_bases": smart, "error": ""}
 
 
-@app.delete("/api/qdrant/collections/{name}", response_model=SimpleMessageResponse)
-def api_delete_collection(name: str) -> SimpleMessageResponse:
-    ok, msg = delete_qdrant_collection(name)
+@app.post("/api/collections/{name}/hide", response_model=SimpleMessageResponse)
+def api_hide_collection(name: str) -> SimpleMessageResponse:
+    ok, msg = hide_collection(name)
     return SimpleMessageResponse(success=ok, message=msg)
+
+
+@app.get("/api/documents")
+def api_documents() -> dict:
+    try:
+        return {"documents": pg_store.list_documents(), "error": ""}
+    except Exception as exc:
+        return {"documents": [], "error": f"Belgeler listelenemedi: {exc}"}
+
+
+@app.get("/api/documents/{document_id}/file")
+def api_document_file(document_id: str) -> StreamingResponse:
+    try:
+        document = pg_store.get_document(document_id)
+        stream = s3_store.open_pdf(document["s3_key"]) if document else None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Belge okunamadı: {exc}") from exc
+    if stream is None:
+        raise HTTPException(status_code=404, detail="Belge bulunamadı.")
+    return StreamingResponse(
+        stream,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(document['source'], safe='')}"},
+    )
 
 
 @app.post("/api/ollama/models/pull", response_model=SimpleMessageResponse)
@@ -360,7 +388,6 @@ def _run_index_job(
     *,
     use_smart: bool,
     collection_base: str,
-    qdrant_url: str,
     embed_model: str,
     chunk_size: int,
     chunk_overlap: int,
@@ -386,7 +413,6 @@ def _run_index_job(
             child_size=smart_child_size,
             child_overlap=smart_child_overlap,
             boundary_llm_model=boundary_llm_model,
-            qdrant_url=qdrant_url,
             embed_model=embed_model,
             ollama_base_url=ollama_base_url,
             progress_callback=progress_cb,
@@ -398,7 +424,6 @@ def _run_index_job(
         collection_name=index_name,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
-        qdrant_url=qdrant_url,
         embed_model=embed_model,
         ollama_base_url=ollama_base_url,
         progress_callback=progress_cb,
@@ -421,41 +446,45 @@ async def start_index_job(
     if not files or not any(f.filename for f in files):
         raise HTTPException(status_code=400, detail="İndekslenecek PDF bulunamadı.")
 
-    tmp = ensure_tmp_dir()
+    pdfs = [up for up in files if up.filename and up.filename.lower().endswith(".pdf")]
+    if not pdfs:
+        raise HTTPException(status_code=400, detail="Geçerli PDF dosyası yok.")
+    names = [Path(up.filename).name for up in pdfs]  # never trust directories in a client file name
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise HTTPException(status_code=400, detail=f"Aynı adlı birden çok dosya: {', '.join(repeated)}")
+
+    # One folder per upload, so a later upload cannot overwrite a file that is still being indexed.
+    job_dir = Path(tempfile.mkdtemp(dir=ensure_tmp_dir()))
     paths: List[str] = []
-    for up in files:
-        if not up.filename or not up.filename.lower().endswith(".pdf"):
-            continue
-        dest = tmp / up.filename
-        content = await up.read()
-        dest.write_bytes(content)
+    for up, name in zip(pdfs, names):
+        dest = job_dir / name
+        dest.write_bytes(await up.read())
         paths.append(str(dest))
 
-    if not paths:
-        raise HTTPException(status_code=400, detail="Geçerli PDF dosyası yok.")
-
-    collection_base = os.environ.get("QDRANT_COLLECTION", DEFAULT_COLLECTION_NAME)
-    qdrant_url = os.environ.get("QDRANT_URL", QDRANT_URL)
+    collection_base = DEFAULT_COLLECTION_NAME
     ollama_base_url = index_ollama_base_url.strip() or get_ollama_base_url()
 
     jid = job_store.create()
 
     def run(progress: Callable[..., Any]) -> dict:
-        return _run_index_job(
-            paths,
-            use_smart=use_smart,
-            collection_base=collection_base,
-            qdrant_url=qdrant_url,
-            embed_model=embed_model,
-            chunk_size=int(chunk_size),
-            chunk_overlap=int(chunk_overlap),
-            smart_parent_size=int(smart_parent_size),
-            smart_child_size=int(smart_child_size),
-            smart_child_overlap=int(smart_child_overlap),
-            boundary_llm_model=boundary_llm_model,
-            ollama_base_url=ollama_base_url,
-            progress_cb=progress,
-        )
+        try:
+            return _run_index_job(
+                paths,
+                use_smart=use_smart,
+                collection_base=collection_base,
+                embed_model=embed_model,
+                chunk_size=int(chunk_size),
+                chunk_overlap=int(chunk_overlap),
+                smart_parent_size=int(smart_parent_size),
+                smart_child_size=int(smart_child_size),
+                smart_child_overlap=int(smart_child_overlap),
+                boundary_llm_model=boundary_llm_model,
+                ollama_base_url=ollama_base_url,
+                progress_cb=progress,
+            )
+        finally:
+            shutil.rmtree(job_dir, ignore_errors=True)  # the PDF lives in MinIO now
 
     job_store.run_async(jid, run)
     return IndexJobStartResponse(job_id=jid)
@@ -552,7 +581,6 @@ async def start_csv_job(
         errors_pre.append("Seçili retrieval tipi için geçerli bir koleksiyon gerekli.")
         csv_path = None
 
-    qdrant_url = os.environ.get("QDRANT_URL", QDRANT_URL)
     ollama_models, _, _, _ = list_ollama_models()
     all_m = sorted({m for m in ollama_models if m})
 
@@ -599,7 +627,6 @@ async def start_csv_job(
                 model_rows = run_full_pipeline(
                     csv_path=str(csv_path),
                     collection_name=csv_collection_name,
-                    qdrant_url=qdrant_url,
                     eval_model=eval_model_name or get_default_eval_model(eval_backend),
                     k=int(k),
                     openai_client=client,

@@ -10,7 +10,8 @@ pymupdf>=1.24.0
 requests
 python-dotenv
 numpy<2
-qdrant-client>=1.17.0
+psycopg[binary]>=3.2
+minio>=7.2
 rank-bm25>=0.2.2
 pydantic>=2.0.0
 portalocker>=2.0.0

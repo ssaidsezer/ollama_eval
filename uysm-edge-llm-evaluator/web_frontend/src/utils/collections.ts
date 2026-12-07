@@ -1,4 +1,4 @@
-/** Build full Qdrant collection names from base name, embed model, and chunk params. */
+/** Build full collection names from base name, embed model, and chunk params. */
 
 function safeEmbed(embed: string) {
   return embed.replace(/:/g, '_').replace(/\//g, '_').replace(/\./g, '_')

@@ -4,11 +4,13 @@ import json as _json
 import os
 import re as _re
 import time
+import uuid
+from pathlib import Path
 from typing import List, Optional, Sequence
 
 import requests
-from qdrant_client.http import models as qmodels
 
+from . import pg_store, s3_store
 from .chunking import (
     _parent_block_id,
     _split_children_from_parent,
@@ -19,8 +21,6 @@ from .config import (
     EMBED_BATCH_SIZE,
     OLLAMA_BASE_URL,
     OLLAMA_EMBED_MODEL,
-    QDRANT_BATCH_SIZE,
-    QDRANT_URL,
     SMART_BOUNDARY_LLM_MODEL,
     SMART_CHILD_OVERLAP,
     SMART_CHILD_SIZE,
@@ -30,12 +30,6 @@ from .config import (
 from .embeddings import get_embeddings
 from .bm25 import invalidate_bm25_cache
 from .pdf_text import _extract_full_pdf_text
-from .qdrant_store import (
-    _ensure_parent_collection,
-    ensure_collection,
-    get_qdrant_client,
-    inspect_parent_child_integrity,
-)
 
 
 def _line_index_to_char_offset(
@@ -268,9 +262,10 @@ def _prepare_source_points(
     child_overlap: int,
     embed_model: str,
     base_url: str,
-) -> tuple[List[qmodels.PointStruct], List[qmodels.PointStruct]]:
-    """Prepare all parent and child points without mutating Qdrant."""
-    parent_points: List[qmodels.PointStruct] = []
+) -> tuple[List[dict], List[dict]]:
+    """Prepare all parent and child rows without writing anything."""
+    name = Path(source).name
+    parent_points: List[dict] = []
     child_specs: List[dict] = []
 
     for block_idx, parent_text in enumerate(refined_blocks):
@@ -279,11 +274,13 @@ def _prepare_source_points(
             continue
         parent_id = _parent_block_id(source, block_idx)
         parent_points.append(
-            qmodels.PointStruct(
-                id=parent_id,
-                vector=[0.0],
-                payload={"text": clean_text, "source": source, "block_idx": block_idx},
-            )
+            {
+                "id": parent_id,
+                "text": clean_text,
+                "parent_id": None,
+                "embedding": None,
+                "metadata": {"source": name, "block_idx": block_idx},
+            }
         )
         child_specs.extend(
             _split_children_from_parent(
@@ -312,15 +309,13 @@ def _prepare_source_points(
         )
 
     child_points = [
-        qmodels.PointStruct(
-            id=child["id"],
-            vector=child_embeddings[idx],
-            payload={
-                **child["metadata"],
-                "text": child["text"],
-                "parent_id": child["parent_id"],
-            },
-        )
+        {
+            "id": child["id"],
+            "text": child["text"],
+            "parent_id": child["parent_id"],
+            "embedding": child_embeddings[idx],
+            "metadata": {**child["metadata"], "source": name},
+        }
         for idx, child in enumerate(child_specs)
     ]
     return parent_points, child_points
@@ -334,15 +329,14 @@ def index_pdfs_smart(
     child_overlap: int = SMART_CHILD_OVERLAP,
     boundary_llm_model: str = SMART_BOUNDARY_LLM_MODEL,
     embed_model: str = OLLAMA_EMBED_MODEL,
-    qdrant_url: str = QDRANT_URL,
     ollama_base_url: str | None = None,
     progress_callback=None,
 ) -> dict:
     """
     Smart chunking pipeline:
         PDF → büyük parent bloklar → LLM semantik sınır tespiti
-        → parent bloklar Qdrant'a kaydedilir
-        → child chunk'lar embed edilip ayrı koleksiyona yazılır
+        → child chunk'lar embed edilir
+        → parent ve child satırları pgvector'e, PDF MinIO'ya yazılır
     """
     parents_col = f"{base_collection}_parents"
     children_col = f"{base_collection}_children"
@@ -352,7 +346,6 @@ def index_pdfs_smart(
         "total_children": 0,
         "pdf_extract_sec": 0.0,
         "llm_boundary_sec": 0.0,
-        "parent_store_sec": 0.0,
         "child_embed_sec": 0.0,
         "child_upsert_sec": 0.0,
         "total_sec": 0.0,
@@ -360,7 +353,6 @@ def index_pdfs_smart(
         "timeout_blocks": [],
     }
     total_t0 = time.time()
-    client = get_qdrant_client(url=qdrant_url)
     run_id = f"smart_{int(time.time() * 1000)}"
     _debug_log(
         run_id,
@@ -402,14 +394,10 @@ def index_pdfs_smart(
         timings["total_sec"] = round(time.time() - total_t0, 2)
         return timings
 
-    _ensure_parent_collection(client, parents_col)
-    children_col_ready = False
-
     total_all_blocks = sum(len(v) for v in source_blocks.values())
     _block_offset = [0]
 
     llm_t0 = time.time()
-    parent_store_acc = 0.0
     child_embed_acc = 0.0
     child_upsert_acc = 0.0
 
@@ -428,7 +416,6 @@ def index_pdfs_smart(
             {
                 "source": os.path.basename(source),
                 "block_count": len(blocks),
-                "children_col_ready": children_col_ready,
             },
         )
 
@@ -496,51 +483,35 @@ def index_pdfs_smart(
 
         if not child_points:
             raise RuntimeError(f"Smart indexing produced no child points for source: {source}")
-        if not children_col_ready:
-            ensure_collection(client, children_col, vector_size=len(child_points[0].vector))
-            children_col_ready = True
-
-        src_filter = qmodels.Filter(
-            must=[qmodels.FieldCondition(key="source", match=qmodels.MatchValue(value=source))]
+        integrity = pg_store.parent_child_report(
+            [(row["id"], row["metadata"]) for row in parent_points],
+            [(row["id"], {**row["metadata"], "parent_id": row["parent_id"]}) for row in child_points],
         )
-        client.delete(
-            collection_name=children_col,
-            points_selector=qmodels.FilterSelector(filter=src_filter),
-            wait=True,
-        )
-        client.delete(
-            collection_name=parents_col,
-            points_selector=qmodels.FilterSelector(filter=src_filter),
-            wait=True,
-        )
+        if not integrity["ok"]:
+            raise RuntimeError(f"Smart index integrity check failed for {source}: {integrity}")
 
         t_cu = time.time()
-        for start in range(0, len(child_points), QDRANT_BATCH_SIZE):
-            client.upsert(
-                collection_name=children_col,
-                points=child_points[start: start + QDRANT_BATCH_SIZE],
-                wait=True,
-            )
+        name = Path(source).name
+        document_id = str(uuid.uuid4())
+        s3_key = f"{document_id}/{name}"
+        s3_store.put_pdf(s3_key, source)  # file first: a failure leaves no half document
+        pg_store.save_document(
+            document_id=document_id,
+            collection=base_collection,
+            source=name,
+            s3_key=s3_key,
+            embed_model=embed_model,
+            rows=[{**row, "collection": parents_col} for row in parent_points]
+            + [{**row, "collection": children_col} for row in child_points],
+        )
         child_upsert_acc += time.time() - t_cu
-
-        t_ps = time.time()
-        for start in range(0, len(parent_points), QDRANT_BATCH_SIZE):
-            client.upsert(
-                collection_name=parents_col,
-                points=parent_points[start: start + QDRANT_BATCH_SIZE],
-                wait=True,
-            )
-        parent_store_acc += time.time() - t_ps
 
         source_parent_written = len(parent_points)
         source_children_written = len(child_points)
         timings["total_parents"] += source_parent_written
         timings["total_children"] += source_children_written
 
-        integrity = inspect_parent_child_integrity(client, base_collection, source=source)
-        if not integrity["ok"]:
-            raise RuntimeError(f"Smart index integrity check failed for {source}: {integrity}")
-        invalidate_bm25_cache(qdrant_url, children_col)
+        invalidate_bm25_cache(children_col)
         _debug_log(
             run_id,
             "H3",
@@ -551,12 +522,10 @@ def index_pdfs_smart(
                 "parents_written": source_parent_written,
                 "children_written": source_children_written,
                 "empty_parent_count": source_empty_parent_count,
-                "children_col_ready": children_col_ready,
             },
         )
 
     timings["llm_boundary_sec"] = round(time.time() - llm_t0, 2)
-    timings["parent_store_sec"] = round(parent_store_acc, 2)
     timings["child_embed_sec"] = round(child_embed_acc, 2)
     timings["child_upsert_sec"] = round(child_upsert_acc, 2)
     timings["timeout_count"] = len(timings["timeout_blocks"])

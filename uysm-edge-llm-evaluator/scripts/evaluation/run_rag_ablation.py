@@ -3,9 +3,9 @@
 
 Default target:
   CSV: data/qa/old/question_answers_100.csv
-  base Qdrant collection: rag_ablation
+  base veritabanı collection: rag_ablation
 
-The script expects these Qdrant collections to exist and be populated:
+The script expects these veritabanı collections to exist and be populated:
   rag_ablation
   rag_ablation_children
   rag_ablation_parents
@@ -47,7 +47,7 @@ from pipeline import (  # noqa: E402
     unload_model,
     write_results_to_csv,
 )
-from web_backend.compat import list_ollama_models, list_qdrant_collections  # noqa: E402
+from web_backend.compat import list_collections, list_ollama_models  # noqa: E402
 
 
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -94,7 +94,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--collection",
         default="rag_ablation",
-        help="Fallback base Qdrant collection. Used when --classic-collection/--smart-collection are not set.",
+        help="Fallback base veritabanı collection. Used when --classic-collection/--smart-collection are not set.",
     )
     parser.add_argument(
         "--classic-collection",
@@ -185,7 +185,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-collection-check",
         action="store_true",
-        help="Qdrant collection existence check'i atla.",
+        help="veritabanı collection existence check'i atla.",
     )
     parser.add_argument(
         "--keep-model-loaded",
@@ -288,7 +288,7 @@ def require_collections(
     classic_collection: str = "",
     smart_collection: str = "",
 ) -> None:
-    collections, error = list_qdrant_collections()
+    collections, error = list_collections()
     if error:
         raise RuntimeError(error)
     existing = set(collections)
@@ -301,7 +301,7 @@ def require_collections(
     missing = sorted(required - existing)
     if missing:
         raise RuntimeError(
-            "Eksik Qdrant koleksiyonları: "
+            "Eksik veritabanı koleksiyonları: "
             + ", ".join(missing)
             + f". Mevcut koleksiyon sayısı: {len(existing)}."
         )

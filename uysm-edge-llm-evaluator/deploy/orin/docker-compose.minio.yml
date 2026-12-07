@@ -1,0 +1,18 @@
+# MinIO itself, built by Chainguard (the official minio/minio image can no longer be pulled).
+name: uysm-rag
+services:
+  minio:
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio@sha256:3afa53f93cbc0f3301d3d0fb455a66462b0195f0010d587c2f589dcec0a6627e}
+    container_name: uysm-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+volumes:
+  minio-data:
