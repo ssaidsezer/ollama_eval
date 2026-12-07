@@ -1,0 +1,11 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+python-multipart>=0.0.9
+pydantic>=2.0.0
+pdfplumber
+pymupdf>=1.24.0
+requests
+python-dotenv
+psycopg[binary]>=3.2
+minio>=7.2
+rank-bm25>=0.2.2

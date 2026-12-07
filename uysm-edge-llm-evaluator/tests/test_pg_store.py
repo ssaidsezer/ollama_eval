@@ -149,3 +149,41 @@ def test_app_role_cannot_delete(sql):
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         with psycopg.connect(DSN) as conn:
             conn.execute(sql)
+
+
+def test_all_documents_includes_hidden_with_mode_and_chunk_count(col):
+    classic = save(col, "a.pdf", "x", [1, 0])
+    smart = save_smart(f"{col}s", "b.pdf")
+    assert pg_store.set_hidden(classic, True) == ""
+    mine = {d["id"]: d for d in pg_store.list_all_documents() if d["id"] in (classic, smart)}
+    assert (mine[classic]["mode"], mine[classic]["chunks"], mine[classic]["hidden"]) == ("classic", 1, True)
+    assert (mine[smart]["mode"], mine[smart]["chunks"], mine[smart]["hidden"]) == ("smart", 1, False)
+    assert mine[classic]["s3_key"] == f"{classic}/a.pdf"
+
+
+def test_restore_brings_a_hidden_document_back_into_search(col):
+    document_id = save(col, "a.pdf", "x", [1, 0])
+    pg_store.set_hidden(document_id, True)
+    assert pg_store.search(col, [1, 0], 5, 0.5) == []
+    assert pg_store.set_hidden(document_id, False) == ""
+    assert len(pg_store.search(col, [1, 0], 5, 0.5)) == 1
+
+
+def test_restore_is_refused_while_a_newer_upload_of_the_same_file_is_visible(col):
+    old = save(col, "a.pdf", "old", [1, 0])
+    save(col, "a.pdf", "new", [1, 0])
+    assert "görünür" in pg_store.set_hidden(old, False)
+    assert [h["payload"]["text"] for h in pg_store.search(col, [1, 0], 5, 0.5)] == ["new"]
+
+
+def test_set_hidden_reports_an_unknown_document():
+    assert pg_store.set_hidden(str(uuid.uuid4()), True) != ""
+    assert pg_store.set_hidden("not-a-uuid", True) != ""
+
+
+def test_visible_stamp_changes_when_visibility_changes(col):
+    before = pg_store.visible_stamp()
+    document_id = save(col, "a.pdf", "x", [1, 0])
+    added = pg_store.visible_stamp()
+    pg_store.set_hidden(document_id, True)
+    assert before != added != pg_store.visible_stamp()

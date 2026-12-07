@@ -26,9 +26,9 @@ class _CachedBM25Index:
     payloads: tuple[dict, ...]
     corpus_texts: tuple[str, ...]
     index: object | None
+    stamp: str
 
 
-# shortcut: per-process cache; restart the backend if another process changes the collections.
 _BM25_CACHE: OrderedDict[str, _CachedBM25Index] = OrderedDict()
 
 
@@ -38,15 +38,16 @@ def _bm25_tokenize(text: str) -> List[str]:
 
 
 def _get_bm25_index(collection_name: str) -> _CachedBM25Index:
+    stamp = pg_store.visible_stamp()  # another process may have indexed or hidden something
     cached = _BM25_CACHE.get(collection_name)
-    if cached is not None:
+    if cached is not None and cached.stamp == stamp:
         _BM25_CACHE.move_to_end(collection_name)
         return cached
 
     payloads = tuple(payload for _id, payload in pg_store.get_records(collection_name))
     corpus_texts = tuple(str(payload.get("text", "")) for payload in payloads)
     index = _BM25Okapi([_bm25_tokenize(text) for text in corpus_texts]) if payloads else None
-    cached = _CachedBM25Index(payloads=payloads, corpus_texts=corpus_texts, index=index)
+    cached = _CachedBM25Index(payloads=payloads, corpus_texts=corpus_texts, index=index, stamp=stamp)
     _BM25_CACHE[collection_name] = cached
     _BM25_CACHE.move_to_end(collection_name)
     while len(_BM25_CACHE) > _BM25_CACHE_MAX_ENTRIES:

@@ -188,6 +188,57 @@ def get_document(document_id: str) -> Optional[dict]:
     return _document(row) if row else None
 
 
+def list_all_documents() -> List[dict]:
+    """Every document, hidden ones too, for the file page."""
+    sql = """
+        SELECT d.id, d.collection, d.source, d.embed_model, d.created_at, d.s3_key,
+               d.hidden_at IS NOT NULL, bool_or(c.collection <> d.collection), count(c.embedding)
+        FROM documents d LEFT JOIN chunks c ON c.document_id = d.id
+        GROUP BY d.id ORDER BY d.created_at DESC
+    """
+    with _connect() as conn:
+        found = conn.execute(sql).fetchall()
+    return [
+        {**_document(row[:6]), "hidden": row[6], "mode": "smart" if row[7] else "classic", "chunks": row[8]}
+        for row in found
+    ]
+
+
+def set_hidden(document_id: str, hidden: bool) -> str:
+    """Hide or restore one document. Returns "" or why nothing changed."""
+    missing = "Belge bulunamadı."
+    try:
+        uuid.UUID(document_id)
+    except ValueError:
+        return missing
+    with _connect() as conn:
+        row = conn.execute("SELECT collection, source FROM documents WHERE id = %s", (document_id,)).fetchone()
+        if not row:
+            return missing
+        if hidden:
+            conn.execute(
+                "UPDATE documents SET hidden_at = now() WHERE id = %s AND hidden_at IS NULL", (document_id,)
+            )
+            return ""
+        # Same lock as save_document, so a restore cannot race an upload of the same file.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (row[0],))
+        if conn.execute(
+            "SELECT 1 FROM documents WHERE collection = %s AND source = %s AND hidden_at IS NULL AND id <> %s",
+            (row[0], row[1], document_id),
+        ).fetchone():
+            return "Bu koleksiyonda aynı adda görünür bir belge var; önce onu gizle."
+        conn.execute("UPDATE documents SET hidden_at = NULL WHERE id = %s", (document_id,))
+    return ""
+
+
+def visible_stamp() -> str:
+    """Changes whenever the set of visible documents does, whichever process changed it."""
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT md5(coalesce(string_agg(id::text, ',' ORDER BY id), '')) FROM documents WHERE hidden_at IS NULL"
+        ).fetchone()[0]
+
+
 def ping() -> None:
     with _connect() as conn:
         conn.execute("SELECT 1 FROM documents LIMIT 1")

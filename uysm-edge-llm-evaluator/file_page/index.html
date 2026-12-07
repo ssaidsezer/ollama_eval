@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dosyalar</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --soft: #8881; --bad: #c0392b; }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  h2 { font-size: 16px; margin: 32px 0 8px; }
+  form { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 16px; background: var(--soft); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  td.name { overflow-wrap: anywhere; }
+  td.actions { text-align: right; white-space: nowrap; }
+  small { opacity: .7; display: block; }
+  button, select { font: inherit; padding: 4px 10px; margin-left: 6px; }
+  #message { min-height: 1.45em; margin: 12px 0 0; }
+  #message.error { color: var(--bad); }
+  .missing { color: var(--bad); }
+  @media (max-width: 600px) { td { display: block; border: 0; padding: 2px 0; } tr { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); } td.actions { text-align: left; } }
+</style>
+</head>
+<body>
+<h1>Dosyalar</h1>
+<form id="upload">
+  <input type="file" id="picker" multiple required aria-label="Yüklenecek dosyalar">
+  <button type="submit">Yükle</button>
+</form>
+<p id="message" role="status" aria-live="polite"></p>
+
+<h2>Depodaki dosyalar (MinIO)</h2>
+<table><tbody id="files"></tbody></table>
+
+<h2>İndeks (pgvector)</h2>
+<table><tbody id="documents"></tbody></table>
+
+<script>
+const message = document.getElementById('message');
+const MODES = { classic: 'Klasik', smart: 'Smart' };
+
+function say(text, isError = false) {
+  message.textContent = text;
+  message.className = isError ? 'error' : '';
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { ...options, headers: { 'X-Uysm': '1', ...options.headers } });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : `Hata ${response.status}`);
+  return body;
+}
+
+// File names come from users: only ever set them as text, never as HTML.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+const when = (iso) => new Date(iso).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' });
+const size = (bytes) => bytes < 1e6 ? `${Math.ceil(bytes / 1000)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+
+function fileRow(file) {
+  const status = !file.supported ? 'indekslenemez (PDF değil)'
+    : file.modes.length ? `indekslendi: ${file.modes.map((m) => MODES[m]).join(', ')}` : 'indekslenmedi';
+  const actions = el('td', { className: 'actions' });
+  if (file.supported) {
+    const mode = el('select', { ariaLabel: 'İndeksleme türü' },
+      el('option', { value: 'classic' }, 'Klasik'), el('option', { value: 'smart' }, 'Smart'));
+    const button = el('button', { type: 'button' }, 'İndeksle');
+    button.onclick = () => index(file, mode.value, button);
+    actions.append(mode, button);
+  }
+  const link = el('a', { href: `/api/download?key=${encodeURIComponent(file.key)}` }, 'İndir');
+  actions.append(' ', link);
+  return el('tr', {},
+    el('td', { className: 'name' }, file.name, el('small', {}, `${size(file.size)} · ${when(file.modified)}`)),
+    el('td', {}, status), actions);
+}
+
+function documentRow(doc) {
+  const button = el('button', { type: 'button' }, doc.hidden ? 'Geri getir' : 'Gizle');
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await api(`/api/documents/${doc.id}/${doc.hidden ? 'restore' : 'hide'}`, { method: 'POST' });
+      say(`${doc.name}: ${doc.hidden ? 'geri getirildi' : 'gizlendi'}.`);
+    } catch (error) {
+      say(error.message, true);
+    }
+    refresh();
+  };
+  const info = el('td', {}, `${MODES[doc.mode]} · ${doc.chunks} parça · ${doc.hidden ? 'gizli' : 'görünür'}`);
+  if (doc.missing_file) info.append(el('small', { className: 'missing' }, 'dosya depoda yok'));
+  return el('tr', {},
+    el('td', { className: 'name' }, doc.name, el('small', {}, when(doc.created_at))),
+    info, el('td', { className: 'actions' }, button));
+}
+
+function fill(id, rows, empty) {
+  document.getElementById(id).replaceChildren(...(rows.length ? rows : [el('tr', {}, el('td', {}, empty))]));
+}
+
+async function refresh() {
+  try {
+    const state = await api('/api/state');
+    if (state.error) say(state.error, true);
+    fill('files', state.files.map(fileRow), 'Henüz dosya yok.');
+    fill('documents', state.documents.map(documentRow), 'Henüz indeks yok.');
+  } catch (error) {
+    say(error.message, true);
+  }
+}
+
+async function index(file, mode, button) {
+  button.disabled = true;
+  say(`${file.name} indeksleniyor…`);
+  try {
+    const { job_id } = await api('/api/index', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: file.key, mode }),
+    });
+    let job;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      job = await api(`/api/jobs/${job_id}`);
+    } while (job.status === 'pending' || job.status === 'running');
+    if (job.status === 'failed') throw new Error(job.error);
+    say(`${file.name} indekslendi.`);
+  } catch (error) {
+    say(`${file.name}: ${error.message}`, true);
+  }
+  button.disabled = false;
+  refresh();
+}
+
+document.getElementById('upload').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const button = form.querySelector('button');
+  const data = new FormData();
+  for (const file of document.getElementById('picker').files) data.append('files', file);
+  button.disabled = true;
+  say('Yükleniyor…');
+  try {
+    const { uploaded } = await api('/api/files', { method: 'POST', body: data });
+    say(`${uploaded} dosya yüklendi.`);
+    form.reset();
+  } catch (error) {
+    say(error.message, true);
+  }
+  button.disabled = false;
+  refresh();
+};
+
+refresh();
+</script>
+</body>
+</html>

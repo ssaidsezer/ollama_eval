@@ -25,6 +25,7 @@ def index_pdfs(
     embed_model: str = OLLAMA_EMBED_MODEL,
     ollama_base_url: str | None = None,
     progress_callback=None,
+    s3_keys: dict | None = None,
 ) -> dict:
     """
     PDF'leri embed edip pgvector'e indeksler, dosyaları MinIO'da saklar.
@@ -104,8 +105,10 @@ def index_pdfs(
     for path, rows in rows_by_path.items():
         name = Path(path).name
         document_id = str(uuid.uuid4())
-        s3_key = f"{document_id}/{name}"
-        s3_store.put_pdf(s3_key, path)  # file first: a failure leaves no half document
+        s3_key = (s3_keys or {}).get(path)  # set when the file is already in MinIO
+        if s3_key is None:
+            s3_key = f"{document_id}/{name}"
+            s3_store.put_pdf(s3_key, path)  # file first: a failure leaves no half document
         pg_store.save_document(
             document_id=document_id,
             collection=collection_name,

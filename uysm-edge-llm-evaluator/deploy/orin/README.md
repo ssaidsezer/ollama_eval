@@ -154,3 +154,27 @@ sonuç al, Yönetim sayfasından PDF'i aç ve `odineapa` uygulamasının eskisi 
 
 **Not:** pgvector kurulduktan sonra Postgres'i düz `postgres:16` imajına döndürmek `uysm_rag` yüzünden
 `pg_dumpall` yedeklerini hata verdirir. Bunu `odineapa` projesinden sorumlu kişiye söyle.
+
+## 8. Dosya sayfası (yükle, indir, indeksle)
+
+Mac'ten, proje kökünden kodu kopyala:
+
+```bash
+COPYFILE_DISABLE=1 tar --no-xattrs -czf - --exclude __pycache__ file_page rag web_backend/__init__.py web_backend/compat.py web_backend/jobs.py deploy/orin/docker-compose.page.yml | ssh odine@192.168.0.129 'mkdir -p uysm-rag/page && tar xzf - -C uysm-rag/page'
+```
+
+Orin'de `ss -ltn | grep ':8765 '` boş dönmeli (güncellemede sayfanın kendisi görünür). Kur ya da güncelle:
+
+```bash
+cd ~/uysm-rag && sudo docker compose --env-file "$HOME/uysm-rag/.env" -f page/deploy/orin/docker-compose.page.yml up -d --build
+```
+
+Mac'te tünel aç, tarayıcıda `http://localhost:8766` (Mac tarafında 8766):
+
+```bash
+ssh -N -L 8766:127.0.0.1:8765 odine@192.168.0.129
+```
+
+Giriş ekranı yoktur: Orin'e SSH ile girebilen herkes kullanabilir. Sayfada silme yoktur; dosyayı
+MinIO'dan (yönetici hesabıyla) silersen indeks listesinde "dosya depoda yok" görünür, "Gizle" ile kaldır.
+

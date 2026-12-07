@@ -40,7 +40,8 @@ def _by_ids(parents, children):
 
 
 @pytest.fixture(autouse=True)
-def clear_bm25_cache_between_tests():
+def clear_bm25_cache_between_tests(monkeypatch):
+    monkeypatch.setattr(pg_store, "visible_stamp", lambda: "same")
     bm25._BM25_CACHE.clear()
     yield
     bm25._BM25_CACHE.clear()
@@ -1059,7 +1060,7 @@ def test_smart_index_pdfs_uses_job_specific_ollama_base_url_for_boundary_and_emb
         calls["embeddings"] = {"texts": texts, "model": model, "base_url": base_url}
         return [[0.1, 0.2]]
 
-    _calls, saved = _fake_stores(monkeypatch, smart_indexing)
+    store_calls, saved = _fake_stores(monkeypatch, smart_indexing)
     monkeypatch.setattr(smart_indexing, "get_embeddings", fake_get_embeddings)
     monkeypatch.setattr(
         smart_indexing,
@@ -1073,8 +1074,11 @@ def test_smart_index_pdfs_uses_job_specific_ollama_base_url_for_boundary_and_emb
         boundary_llm_model="qwen3:1.7b",
         embed_model="embeddinggemma:300m",
         ollama_base_url="http://192.168.1.151:11434",
+        s3_keys={"doc.pdf": "k/doc.pdf"},
     )
 
+    assert store_calls == ["save_document"]
+    assert saved[0]["s3_key"] == "k/doc.pdf"
     assert calls["boundary"] == {
         "base_url": "http://192.168.1.151:11434",
         "model": "qwen3:1.7b",
@@ -1645,3 +1649,38 @@ def test_run_full_pipeline_marks_empty_bm25_context(monkeypatch) -> None:
     assert rows[0]["rag_context_status"] == "empty"
     assert rows[0]["retrieved_chunk_size"] == 0
     assert rows[0]["retrieved_chunks"] == "[]"
+
+
+def test_index_pdfs_reuses_an_existing_object_instead_of_uploading(monkeypatch) -> None:
+    _fake_classic_chunks(monkeypatch)
+    calls, saved = _fake_stores(monkeypatch, indexing)
+    monkeypatch.setattr(indexing, "get_embeddings", lambda texts, model, base_url: [[0.1]])
+
+    indexing.index_pdfs(
+        ["/tmp/x/doc.pdf"], collection_name="docs", embed_model="m", s3_keys={"/tmp/x/doc.pdf": "k/doc.pdf"}
+    )
+
+    assert calls == ["save_document"]
+    assert saved[0]["s3_key"] == "k/doc.pdf"
+
+
+def test_bm25_rebuilds_when_the_visible_documents_change(monkeypatch) -> None:
+    builds = []
+
+    class FakeBM25:
+        def __init__(self, corpus):
+            builds.append(corpus)
+
+        def get_scores(self, query):
+            return [1.0]
+
+    stamps = iter(["a", "a", "b"])
+    monkeypatch.setattr(pg_store, "visible_stamp", lambda: next(stamps))
+    monkeypatch.setattr(bm25, "_BM25_AVAILABLE", True)
+    monkeypatch.setattr(bm25, "_BM25Okapi", FakeBM25)
+    monkeypatch.setattr(pg_store, "get_records", _records([{"text": "Alpha"}]))
+
+    for _ in range(3):
+        bm25.retrieve_chunks_bm25("alpha", collection_name="docs")
+
+    assert len(builds) == 2

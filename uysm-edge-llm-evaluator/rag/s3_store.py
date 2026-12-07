@@ -1,4 +1,4 @@
-"""PDF storage in MinIO (S3). Objects are only written and read, never deleted."""
+"""Document storage in MinIO (S3). Objects are only written and read, never deleted."""
 
 from __future__ import annotations
 
@@ -41,6 +41,22 @@ def open_pdf(key: str) -> Iterator[bytes]:
             response.release_conn()
 
     return stream()
+
+
+def list_objects() -> list[dict]:
+    return [
+        {"key": item.object_name, "size": item.size, "modified": item.last_modified.isoformat()}
+        for item in _client().list_objects(S3_BUCKET, recursive=True)
+    ]
+
+
+def put_stream(key: str, stream, content_type: str) -> None:
+    # Unknown length: MinIO reads the stream in parts instead of holding the file in memory.
+    _client().put_object(S3_BUCKET, key, stream, length=-1, part_size=10 * 1024 * 1024, content_type=content_type)
+
+
+def download_to(key: str, path: str) -> None:
+    _client().fget_object(S3_BUCKET, key, path)
 
 
 def ping() -> None:
