@@ -136,6 +136,12 @@ Beklenen: `Silme reddedildi.` ve `MinIO hazır.`
 
 ## 7. Mac tarafı
 
+Vektör modeli Orin'deki Ollama'da yoksa indir (yaklaşık 620 MB):
+
+```bash
+sudo docker exec ollama ollama pull embeddinggemma
+```
+
 Parolaları `~/uysm-rag/.env` dosyasından Mac'teki proje `.env` dosyasına kendin yaz
 (`.env.example`: `PG_DSN`, `S3_SECRET_KEY`). Tüneli aç:
 
