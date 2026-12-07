@@ -178,3 +178,30 @@ ssh -N -L 8766:127.0.0.1:8765 odine@192.168.0.129
 Giriş ekranı yoktur: Orin'e SSH ile girebilen herkes kullanabilir. Sayfada silme yoktur; dosyayı
 MinIO'dan (yönetici hesabıyla) silersen indeks listesinde "dosya depoda yok" görünür, "Gizle" ile kaldır.
 
+
+## 9. odineapa aramasını pgvector'a bağla
+
+odineapa'nın `rag_query` adımı artık `uysm_rag`'de arar (kod değişikliği OdineAPA deposunda).
+Bu depodan gereken iki dosyayı Orin'e kopyala:
+
+```bash
+tar --no-xattrs -czf - deploy/orin/odineapa_rag.sql deploy/orin/qdrant_to_pg.py | ssh odine@192.168.0.129 'mkdir -p uysm-rag/page && tar xzf - -C uysm-rag/page'
+```
+
+Orin'de salt-okur kullanıcıyı aç. Şifre Orin'de üretilir ve yalnızca `.env.orin` dosyasına yazılır:
+
+```bash
+cd ~/uysm-rag/page && RAG_PW=$(openssl rand -hex 24) && { printf '\\set pw %s\n' "$RAG_PW"; cat deploy/orin/odineapa_rag.sql; } | sudo docker exec -i odineapa-pg sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' && printf '\nRAG_DSN=postgresql://odineapa_rag:%s@127.0.0.1:5433/uysm_rag\n' "$RAG_PW" | sudo tee -a /ssd1/odine-apa/.env.orin >/dev/null; unset RAG_PW
+```
+
+Qdrant'taki koleksiyonu kopyala. İlk komut yalnızca bakar; ikincisi yazar ve iki kez çalışmaz:
+
+```bash
+sudo docker start qdrant && sleep 5
+sudo docker exec -i uysm-file-page python - < ~/uysm-rag/page/deploy/orin/qdrant_to_pg.py
+sudo docker exec -i uysm-file-page python - yaz < ~/uysm-rag/page/deploy/orin/qdrant_to_pg.py && sudo docker stop qdrant
+```
+
+Sonra odineapa'yı yeni koduyla yalnızca uygulama kabını kurarak yeniden başlat:
+`sudo docker compose -p odine-apa --env-file .env.orin -f docker-compose.orin.yml up -d --build --no-deps app`
+(`/ssd1/odine-apa` içinde).
