@@ -1,3 +1,0 @@
-# Built on the exact image odineapa-pg already runs, so the OS and collation stay the same.
-FROM uysm/pg-base:16
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql-16-pgvector && rm -rf /var/lib/apt/lists/*

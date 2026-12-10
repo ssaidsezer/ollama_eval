@@ -1,4 +1,5 @@
-"""pg_store tests. They need a throwaway pgvector database built from deploy/orin/schema.sql."""
+"""pg_store tests. They need a throwaway pgvector database with OdineAPA's documents/chunks tables
+(OdineAPA: `uv run alembic upgrade head`)."""
 
 from __future__ import annotations
 
