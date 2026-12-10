@@ -10,7 +10,7 @@ from typing import List, Tuple
 import requests
 from dotenv import load_dotenv
 
-from rag import pg_store
+from rag import config as rag_config, pg_store
 from rag.bm25 import invalidate_bm25_cache
 from rag.config import DEFAULT_COLLECTION_NAME
 
@@ -168,6 +168,8 @@ def list_embedding_models() -> tuple[List[str], str]:
     ]
 
     embed_models = [name for name in all_names if is_embedding_model(host, name)]
+    if rag_config.EMBEDDING_URL:
+        embed_models.append(rag_config.EMBEDDING_SERVICE_MODEL)
     return embed_models, ""
 
 

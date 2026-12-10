@@ -12,6 +12,10 @@ load_dotenv(WORKSPACE_DIR / ".env", override=True)
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "")
 OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "").strip()
+# Orin'deki EmbeddingGemma servisi (8081). uysm_embeddinggemma_300m_* koleksiyonlari bununla gomuldu;
+# Ollama'nin embeddinggemma'si ayni vektorleri vermez. Model adi koleksiyon adinda gecmeli.
+EMBEDDING_URL = os.getenv("EMBEDDING_URL", "").strip()
+EMBEDDING_SERVICE_MODEL = "embeddinggemma_300m"
 DEFAULT_COLLECTION_NAME = os.getenv("RAG_COLLECTION", "uysm")
 PG_DSN = os.getenv("PG_DSN", "")
 S3_ENDPOINT = os.getenv("S3_ENDPOINT", "")

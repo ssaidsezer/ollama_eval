@@ -4,7 +4,23 @@ from typing import List
 
 import requests
 
+from . import config
 from .config import OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
+
+
+def _service_embeddings(texts: List[str], timeout: int) -> List[List[float]]:
+    """EMBEDDING_URL servisi tek metin alir: {"text": ...} -> {"embedding": [...]}."""
+    if not config.EMBEDDING_URL:
+        raise ValueError(f"'{config.EMBEDDING_SERVICE_MODEL}' icin EMBEDDING_URL tanimli degil.")
+    out: List[List[float]] = []
+    for text in texts:
+        resp = requests.post(config.EMBEDDING_URL, json={"text": text}, timeout=timeout)
+        resp.raise_for_status()
+        embedding = (resp.json() or {}).get("embedding")
+        if not embedding:
+            raise RuntimeError(f"Embedding servisi bos vektor dondu: {config.EMBEDDING_URL}")
+        out.append(embedding)
+    return out
 
 
 def get_embeddings(
@@ -19,6 +35,9 @@ def get_embeddings(
     """
     if not model or not str(model).strip():
         raise ValueError("Embedding modeli seçilmedi.")
+
+    if model == config.EMBEDDING_SERVICE_MODEL:
+        return _service_embeddings(texts, timeout)
 
     if not base_url:
         raise ValueError(
