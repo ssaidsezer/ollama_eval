@@ -7,6 +7,8 @@ import Typography from '@mui/material/Typography'
 import { ThemeProvider } from '@mui/material/styles'
 import type { ReactNode } from 'react'
 import { useState } from 'react'
+import Alert from '@mui/material/Alert'
+import { IS_DEMO } from './api/client'
 import { ConnectionHeader } from './components/ConnectionHeader'
 import { AnalysisPage } from './pages/AnalysisPage'
 import { AsrBenchmarkPage } from './pages/AsrBenchmarkPage'
@@ -48,6 +50,13 @@ export default function App() {
           PDF tabanlı Türkçe RAG sistemi: PDF&apos;leri PostgreSQL&apos;e (pgvector) indeksle (Ollama embedding ile),
           CSV&apos;den soruları değerlendir, cevapları Ollama ile üret ve değerlendir.
         </Typography>
+
+        {IS_DEMO && (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            Statik demo: arayüz, gerçek kurulumdan alınmış bir anlık görüntüyle çalışır. İndeksleme ve
+            değerlendirme gibi işlemler arka uç gerektirdiği için kapalıdır.
+          </Alert>
+        )}
 
         <ConnectionHeader />
 

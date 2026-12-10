@@ -1,0 +1,1 @@
+{"db_ok":true,"db_message":"PostgreSQL bağlı","s3_ok":true,"s3_message":"MinIO bağlı","ollama_ok":true,"ollama_message":"Ollama bağlı (http://orin:11434)","monitor":null,"monitor_error":"MONITOR_URL tanımlı değil."}

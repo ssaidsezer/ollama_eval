@@ -1,0 +1,8 @@
+// Statik demo (arka uçsuz): npm run build:demo && npx wrangler deploy -c wrangler.demo.jsonc
+{
+  "name": "ragevaluation",
+  "compatibility_date": "2026-12-01",
+  "account_id": "3042762b19431fe5c6b8ba9d45d310b8",
+  "assets": { "directory": "./dist-demo", "not_found_handling": "single-page-application" },
+  "routes": [{ "pattern": "ragevaluation.saidsezer.com", "custom_domain": true }]
+}
